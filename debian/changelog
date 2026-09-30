@@ -1,0 +1,10 @@
+butt-enhanced (1.45.0-enhanced-1) unstable; urgency=medium
+
+  * Version enhanced avec support AES67 et StereoTool SDK
+  * Support Linux Debian/Ubuntu
+  * Intégration AES67 pour streaming Audio-over-IP
+  * Support StereoTool SDK (optionnel, nécessite licence PRO)
+  * Compatible avec licence FM Pro de Cause Commune
+
+ -- Radio Cause Commune <contact@causecommune.fm>  Mon, 11 Nov 2024 12:00:00 +0100
+

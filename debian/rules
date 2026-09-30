@@ -1,0 +1,31 @@
+#!/usr/bin/make -f
+
+export DH_VERBOSE = 1
+
+%:
+	dh $@
+
+override_dh_auto_configure:
+	./configure --prefix=/usr --disable-aac
+
+override_dh_auto_install:
+	dh_auto_install
+	# Installer les fichiers supplémentaires
+	install -d $(DESTDIR)/usr/share/applications
+	install -m 644 usr/share/applications/*.desktop $(DESTDIR)/usr/share/applications/ || true
+	install -d $(DESTDIR)/usr/share/icons/hicolor
+	cp -r usr/share/icons/* $(DESTDIR)/usr/share/icons/hicolor/ || true
+	install -d $(DESTDIR)/usr/share/pixmaps
+	cp -r usr/share/pixmaps/* $(DESTDIR)/usr/share/pixmaps/ || true
+
+override_dh_auto_clean:
+	# Supprimer d'abord les fichiers de configuration pour éviter les erreurs
+	rm -f config.h config.log config.status Makefile 2>/dev/null || true
+	rm -rf autom4te.cache 2>/dev/null || true
+	# Si config.status existe, faire un distclean propre
+	@if [ -f config.status ]; then \
+		./config.status --recheck >/dev/null 2>&1 || true; \
+		$(MAKE) distclean >/dev/null 2>&1 || true; \
+	fi
+	# Appeler dh_auto_clean qui va nettoyer le reste
+	dh_auto_clean || true
