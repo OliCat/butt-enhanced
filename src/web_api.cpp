@@ -124,6 +124,91 @@ static void update_aes67_ui_on_main_thread(void *userdata) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Commands that mutate cfg / audio-processing state. They are executed on the
+// main thread (FLTK or headless loop) to avoid data races with the HTTP thread.
+// Payloads are heap-allocated by the HTTP thread and freed by the callback.
+// ---------------------------------------------------------------------------
+struct st_toggle_cmd {
+  bool is_stream;
+  int enable; // -1 = toggle
+};
+
+struct st_preset_cmd {
+  bool is_stream;
+  char *path;
+};
+
+static void dispatch_to_main_thread(void (*cb)(void *), void *data) {
+  if (g_headless_mode)
+    headless_inject_command(cb, data);
+  else
+    Fl::awake(cb, data);
+}
+
+static void toggle_stereotool_on_main_thread(void *userdata) {
+  st_toggle_cmd *c = (st_toggle_cmd *)userdata;
+  if (!c)
+    return;
+
+  int *enabled =
+      c->is_stream ? &cfg.stereo_tool.enabled_stream : &cfg.stereo_tool.enabled_rec;
+  stereo_tool_t *st = c->is_stream ? &st_stream : &st_record;
+  char *preset = c->is_stream ? cfg.stereo_tool.preset_file_stream
+                              : cfg.stereo_tool.preset_file_rec;
+
+  int new_val = (c->enable < 0) ? !*enabled : c->enable;
+  *enabled = new_val;
+
+  if (new_val) {
+    if (!st->instance) {
+      stereo_tool_create_instance(
+          st, cfg.stereo_tool.license_key,
+          cfg.audio.samplerate ? cfg.audio.samplerate : 48000, 2);
+    }
+    if (preset)
+      stereo_tool_load_preset(st, preset);
+    st->status = STEREO_TOOL_ENABLED;
+  } else {
+    st->status = STEREO_TOOL_DISABLED;
+  }
+
+  free(c);
+  update_st_ui_on_main_thread(NULL);
+}
+
+static void load_st_preset_on_main_thread(void *userdata) {
+  st_preset_cmd *c = (st_preset_cmd *)userdata;
+  if (!c)
+    return;
+
+  char **slot = c->is_stream ? &cfg.stereo_tool.preset_file_stream
+                             : &cfg.stereo_tool.preset_file_rec;
+  stereo_tool_t *st = c->is_stream ? &st_stream : &st_record;
+
+  free(*slot);
+  *slot = c->path; // ownership transferred
+  if (st->instance)
+    stereo_tool_load_preset(st, *slot);
+
+  free(c);
+}
+
+static void toggle_aes67_on_main_thread(void *userdata) {
+  int enable = (int)(intptr_t)userdata; // -1 = toggle
+  int new_val = (enable < 0) ? !cfg.aes67.active : enable;
+  cfg.aes67.active = new_val;
+
+  aes67_output_t *aes = aes67_output_get_global_instance();
+  if (aes) {
+    if (new_val)
+      aes67_output_enable(aes);
+    else
+      aes67_output_disable(aes);
+  }
+  update_aes67_ui_on_main_thread(NULL);
+}
+
 static void add_preset_if_unique(cJSON *arr, const char *name,
                                  const char *path) {
   int size = cJSON_GetArraySize(arr);
@@ -490,54 +575,15 @@ static void handle_api_control(struct mg_connection *c,
     mg_http_get_var(&hm->body, "target", target, sizeof(target));
     mg_http_get_var(&hm->body, "enable", enable_str, sizeof(enable_str));
 
-    bool is_stream = (strcmp(target, "rec") != 0);
-    int new_val;
-    if (strlen(enable_str) > 0) {
-      new_val = atoi(enable_str) ? 1 : 0;
+    st_toggle_cmd *c = (st_toggle_cmd *)calloc(1, sizeof(st_toggle_cmd));
+    if (c) {
+      c->is_stream = (strcmp(target, "rec") != 0);
+      c->enable = (strlen(enable_str) > 0) ? atoi(enable_str) : -1;
+      dispatch_to_main_thread(toggle_stereotool_on_main_thread, c);
+      success = true;
     } else {
-      new_val = is_stream ? !cfg.stereo_tool.enabled_stream
-                          : !cfg.stereo_tool.enabled_rec;
+      success = false;
     }
-
-    if (is_stream) {
-      cfg.stereo_tool.enabled_stream = new_val;
-      if (new_val) {
-        if (!st_stream.instance) {
-          stereo_tool_create_instance(
-              &st_stream, cfg.stereo_tool.license_key,
-              cfg.audio.samplerate ? cfg.audio.samplerate : 48000, 2);
-        }
-        if (cfg.stereo_tool.preset_file_stream) {
-          stereo_tool_load_preset(&st_stream,
-                                  cfg.stereo_tool.preset_file_stream);
-        }
-        st_stream.status = STEREO_TOOL_ENABLED;
-      } else {
-        st_stream.status = STEREO_TOOL_DISABLED;
-      }
-    } else {
-      cfg.stereo_tool.enabled_rec = new_val;
-      if (new_val) {
-        if (!st_record.instance) {
-          stereo_tool_create_instance(
-              &st_record, cfg.stereo_tool.license_key,
-              cfg.audio.samplerate ? cfg.audio.samplerate : 48000, 2);
-        }
-        if (cfg.stereo_tool.preset_file_rec) {
-          stereo_tool_load_preset(&st_record, cfg.stereo_tool.preset_file_rec);
-        }
-        st_record.status = STEREO_TOOL_ENABLED;
-      } else {
-        st_record.status = STEREO_TOOL_DISABLED;
-      }
-    }
-
-    if (g_headless_mode)
-      headless_inject_command(update_st_ui_on_main_thread, NULL);
-    else
-      Fl::awake(update_st_ui_on_main_thread, NULL);
-
-    success = true;
   } else if (strcmp(cmd, "load_stereotool_preset") == 0) {
     char target[32] = {0};
     char preset[512] = {0};
@@ -564,47 +610,23 @@ static void handle_api_control(struct mg_connection *c,
         }
       }
 
-      if (is_stream) {
-        if (cfg.stereo_tool.preset_file_stream)
-          free(cfg.stereo_tool.preset_file_stream);
-        cfg.stereo_tool.preset_file_stream = strdup(full_path);
-        if (st_stream.instance) {
-          stereo_tool_load_preset(&st_stream, full_path);
-        }
+      st_preset_cmd *c = (st_preset_cmd *)calloc(1, sizeof(st_preset_cmd));
+      if (c) {
+        c->is_stream = is_stream;
+        c->path = strdup(full_path);
+        dispatch_to_main_thread(load_st_preset_on_main_thread, c);
+        success = true;
       } else {
-        if (cfg.stereo_tool.preset_file_rec)
-          free(cfg.stereo_tool.preset_file_rec);
-        cfg.stereo_tool.preset_file_rec = strdup(full_path);
-        if (st_record.instance) {
-          stereo_tool_load_preset(&st_record, full_path);
-        }
+        success = false;
       }
-      success = true;
     } else {
       success = false;
     }
   } else if (strcmp(cmd, "toggle_aes67") == 0) {
     char enable_str[16] = {0};
     mg_http_get_var(&hm->body, "enable", enable_str, sizeof(enable_str));
-    aes67_output_t *aes = aes67_output_get_global_instance();
-    int new_val;
-    if (strlen(enable_str) > 0) {
-      new_val = atoi(enable_str) ? 1 : 0;
-    } else {
-      new_val = !cfg.aes67.active;
-    }
-    cfg.aes67.active = new_val;
-    if (aes) {
-      if (new_val) {
-        aes67_output_enable(aes);
-      } else {
-        aes67_output_disable(aes);
-      }
-    }
-    if (g_headless_mode)
-      headless_inject_command(update_aes67_ui_on_main_thread, NULL);
-    else
-      Fl::awake(update_aes67_ui_on_main_thread, NULL);
+    int enable = (strlen(enable_str) > 0) ? atoi(enable_str) : -1;
+    dispatch_to_main_thread(toggle_aes67_on_main_thread, (void *)(intptr_t)enable);
     success = true;
   } else {
     success = false;

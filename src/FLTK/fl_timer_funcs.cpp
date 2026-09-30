@@ -52,6 +52,7 @@
 #include "url.h"
 #include "util.h"
 #include "webrtc.h"
+#include "headless_event_loop.h"
 #ifdef WITH_RADIOCO
 #include "radioco.h"
 #endif
@@ -557,8 +558,8 @@ void is_connected_timer(void *) {
     tray_agent_send_cmd(TA_CONNECT_STATE);
 #endif
 
-    Fl::remove_timeout(&display_info_timer);
-    Fl::remove_timeout(&is_connected_timer);
+    butt_remove_timeout(display_info_timer);
+    butt_remove_timeout(is_connected_timer);
     if (!g_headless_mode) {
       fl_g->button_connect->color(FL_BACKGROUND_COLOR);
       fl_g->button_connect->redraw();
@@ -849,8 +850,8 @@ void split_recording_file(void) {
 
 void reset_stream_signal_detection_timer(void) {
   if (cfg.main.signal_detection == 1 && cfg.main.signal_threshold > 0) {
-    Fl::remove_timeout(&stream_signal_timer);
-    Fl::add_timeout(1, &stream_signal_timer);
+    butt_remove_timeout(stream_signal_timer);
+    butt_add_timeout(1, stream_signal_timer, NULL);
   }
 }
 
@@ -873,13 +874,13 @@ void stream_signal_timer(void *) {
     timer_stop(&signal_timer);
   }
 
-  Fl::repeat_timeout(0.1, &stream_signal_timer);
+  butt_repeat_timeout(0.1, stream_signal_timer, NULL);
 }
 
 void reset_record_signal_detection_timer(void) {
   if (cfg.rec.signal_detection == 1 && cfg.rec.signal_threshold > 0) {
-    Fl::remove_timeout(&record_signal_timer);
-    Fl::add_timeout(1, &record_signal_timer);
+    butt_remove_timeout(record_signal_timer);
+    butt_add_timeout(1, record_signal_timer, NULL);
   }
 }
 
@@ -903,13 +904,13 @@ void record_signal_timer(void *) {
     timer_stop(&signal_timer);
   }
 
-  Fl::repeat_timeout(0.1, &record_signal_timer);
+  butt_repeat_timeout(0.1, record_signal_timer, NULL);
 }
 
 void reset_stream_silence_detection_timer(void) {
   if (cfg.main.silence_detection == 1 && cfg.main.silence_threshold > 0) {
-    Fl::remove_timeout(&stream_silence_timer);
-    Fl::add_timeout(1, &stream_silence_timer);
+    butt_remove_timeout(stream_silence_timer);
+    butt_add_timeout(1, stream_silence_timer, NULL);
   }
 }
 
@@ -935,13 +936,13 @@ void stream_silence_timer(void *) {
     timer_stop(&silence_timer);
   }
 
-  Fl::repeat_timeout(0.1, &stream_silence_timer);
+  butt_repeat_timeout(0.1, stream_silence_timer, NULL);
 }
 
 void reset_record_silence_detection_timer(void) {
   if (cfg.rec.silence_detection == 1 && cfg.rec.silence_threshold > 0) {
-    Fl::remove_timeout(&record_silence_timer);
-    Fl::add_timeout(1, &record_silence_timer);
+    butt_remove_timeout(record_silence_timer);
+    butt_add_timeout(1, record_silence_timer, NULL);
   }
 }
 
@@ -965,7 +966,7 @@ void record_silence_timer(void *) {
     timer_stop(&silence_timer);
   }
 
-  Fl::repeat_timeout(0.1, &record_silence_timer);
+  butt_repeat_timeout(0.1, record_silence_timer, NULL);
 }
 
 void wait_for_radioco_timer(void *) {
@@ -1013,7 +1014,7 @@ void wait_for_radioco_timer(void *) {
   }
 
 exit:
-  Fl::repeat_timeout(1, &wait_for_radioco_timer);
+  butt_repeat_timeout(1, wait_for_radioco_timer, NULL);
 #endif
 }
 
@@ -1136,7 +1137,7 @@ void songfile_timer(void *user_data) {
       strcpy(cfg.main.song, last_line);
     }
 
-    Fl::add_timeout(cfg.main.song_delay, &update_song);
+    butt_add_timeout(cfg.main.song_delay, update_song, NULL);
   } else {
     // read first line
     fgets_ret = fgets(song, 500, cfg.main.song_fd);
@@ -1170,13 +1171,13 @@ void songfile_timer(void *user_data) {
       strcpy(cfg.main.song, song);
     }
 
-    Fl::add_timeout(cfg.main.song_delay, &update_song);
+    butt_add_timeout(cfg.main.song_delay, update_song, NULL);
   }
 
   fclose(cfg.main.song_fd);
 
 exit:
-  Fl::repeat_timeout(repeat_time, &songfile_timer);
+  butt_repeat_timeout(repeat_time, songfile_timer, NULL);
 }
 
 void *url_song_update_thread_func(void *user_data) {
@@ -1209,10 +1210,13 @@ void *url_song_update_thread_func(void *user_data) {
   cfg.main.song = (char *)realloc(cfg.main.song, strlen(song) + 1);
   strcpy(cfg.main.song, song);
 
-  // Call Fl::add_timeout from main thread
-  Fl::awake([](void *) -> void {
-    Fl::add_timeout(cfg.main.song_delay, &update_song);
-  });
+  // Schedule update_song from main thread
+  if (g_headless_mode)
+    headless_inject_command(update_song, NULL);
+  else
+    Fl::awake([](void *) -> void {
+      butt_add_timeout(cfg.main.song_delay, update_song, NULL);
+    });
 
 return_thread:
   // Detach thread (free ressources) because no one will call pthread_join() on
@@ -1235,7 +1239,7 @@ void song_url_timer(void *user_data) {
     }
   }
 
-  Fl::repeat_timeout(cfg.main.song_update_url_interval, &song_url_timer);
+  butt_repeat_timeout(cfg.main.song_update_url_interval, song_url_timer, NULL);
 }
 
 void app_timer(void *user_data) {
@@ -1253,17 +1257,17 @@ void app_timer(void *user_data) {
       if (cfg.main.song == NULL || strcmp(cfg.main.song, track) || reset == 1) {
         cfg.main.song = (char *)realloc(cfg.main.song, strlen(track) + 1);
         strcpy(cfg.main.song, track);
-        Fl::add_timeout(cfg.main.song_delay, &update_song);
+        butt_add_timeout(cfg.main.song_delay, update_song, NULL);
       }
       free((void *)track);
     } else {
       if (cfg.main.song != NULL && strcmp(cfg.main.song, "")) {
         cfg.main.song = (char *)realloc(cfg.main.song, 1);
         strcpy(cfg.main.song, "");
-        Fl::add_timeout(cfg.main.song_delay, &update_song);
+        butt_add_timeout(cfg.main.song_delay, update_song, NULL);
       }
     }
   }
 
-  Fl::repeat_timeout(1, &app_timer);
+  butt_repeat_timeout(1, app_timer, NULL);
 }
