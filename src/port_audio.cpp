@@ -534,7 +534,7 @@ int snd_open_streams(void) {
   snd_start_mixer_thread();
 
   g_vu_meter_timer_is_active = 1;
-  printf("🔍 INIT: Démarrage timer VU-mètre, headless=%d\n", g_headless_mode ? 1 : 0);
+  printf("[DEBUG]  INIT: Démarrage timer VU-mètre, headless=%d\n", g_headless_mode ? 1 : 0);
   fflush(stdout);
   
   // En mode headless, utiliser directement un timer répétitif pour éviter les deadlocks
@@ -542,12 +542,12 @@ int snd_open_streams(void) {
     extern void vu_meter_timer(void *);
     // Utiliser butt_repeat_timeout qui gère la map correctement
     butt_repeat_timeout(0.05, vu_meter_timer, NULL);
-    printf("🔍 INIT: Timer VU-mètre répétitif créé\n");
+    printf("[DEBUG]  INIT: Timer VU-mètre répétitif créé\n");
     fflush(stdout);
   } else {
     butt_add_timeout(0.01, vu_meter_timer, NULL);
   }
-  printf("🔍 INIT: Timer VU-mètre ajouté\n");
+  printf("[DEBUG]  INIT: Timer VU-mètre ajouté\n");
   fflush(stdout);
 
   // Initialize AES67 after everything else is ready
@@ -794,7 +794,7 @@ void snd_start_mixer_thread(void) {
   snd_reset_samplerate_conv(SND_STREAM);
   snd_reset_samplerate_conv(SND_REC);
 
-  printf("🔍 MIXER: Démarrage du thread mixer, headless=%d\n", g_headless_mode ? 1 : 0);
+  printf("[DEBUG]  MIXER: Démarrage du thread mixer, headless=%d\n", g_headless_mode ? 1 : 0);
   fflush(stdout);
   
   if (pthread_create(&mixer_thread_joinable, NULL, snd_mixer_thread, NULL) !=
@@ -804,7 +804,7 @@ void snd_start_mixer_thread(void) {
     return;
   }
   
-  printf("🔍 MIXER: Thread mixer créé avec succès\n");
+  printf("[DEBUG]  MIXER: Thread mixer créé avec succès\n");
   fflush(stdout);
 }
 
@@ -814,7 +814,7 @@ void snd_stop_mixer_thread(void) {
 }
 
 void *snd_mixer_thread(void *data) {
-  printf("🔍 MIXER_THREAD: Démarrage, headless=%d\n", g_headless_mode ? 1 : 0);
+  printf("[DEBUG]  MIXER_THREAD: Démarrage, headless=%d\n", g_headless_mode ? 1 : 0);
   fflush(stdout);
   
   int frame_size = pa_frames * cfg.audio.channel * sizeof(float);
@@ -1052,7 +1052,7 @@ void *snd_mixer_thread(void *data) {
     static int mixer_frame_count = 0;
     mixer_frame_count++;
     if (mixer_frame_count <= 10 || mixer_frame_count % 50 == 0) { // Log les 10 premiers puis toutes les ~2.5 secondes
-      printf("🔍 MIXER: pa_new_frames=1 (frame #%d), headless=%d\n", 
+      printf("[DEBUG]  MIXER: pa_new_frames=1 (frame #%d), headless=%d\n", 
              mixer_frame_count, g_headless_mode ? 1 : 0);
       fflush(stdout);
     }
@@ -1951,7 +1951,7 @@ void snd_init_aes67(void) {
     aes67_output->config.dscp = cfg.aes67.dscp;
 
     // DEBUG: Afficher l'état de cfg.aes67.iface
-    printf("🔍 DEBUG: cfg.aes67.iface = '%s' (ptr=%p, len=%zu)\n",
+    printf("[DEBUG]  DEBUG: cfg.aes67.iface = '%s' (ptr=%p, len=%zu)\n",
            cfg.aes67.iface ? cfg.aes67.iface : "(null)",
            (void *)cfg.aes67.iface,
            cfg.aes67.iface ? strlen(cfg.aes67.iface) : 0);
@@ -1961,13 +1961,13 @@ void snd_init_aes67(void) {
               sizeof(aes67_output->config.outgoing_if) - 1);
       aes67_output->config
           .outgoing_if[sizeof(aes67_output->config.outgoing_if) - 1] = '\0';
-      printf("✅ AES67: Interface réseau pré-configurée: %s\n",
+      printf("[OK]  AES67: Interface réseau pré-configurée: %s\n",
              cfg.aes67.iface);
     } else {
-      printf("⚠️  AES67: cfg.aes67.iface est vide au démarrage\n");
+      printf("[WARN]   AES67: cfg.aes67.iface est vide au démarrage\n");
     }
     aes67_output->config.multicast_loopback = cfg.aes67.loopback;
-    printf("🔍 DEBUG: multicast_loopback configuré = %d\n", cfg.aes67.loopback);
+    printf("[DEBUG]  DEBUG: multicast_loopback configuré = %d\n", cfg.aes67.loopback);
 
     // Maintenant initialiser (cela créera le socket avec tous les paramètres
     // corrects)

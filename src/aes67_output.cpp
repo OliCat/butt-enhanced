@@ -87,7 +87,7 @@ int aes67_output_init(aes67_output_t* output) {
     output->config.ttl = saved_ttl;
     output->config.dscp = saved_dscp;
     
-    printf("🔍 DEBUG INIT: Restauré outgoing_if='%s', loopback=%d\n", 
+    printf("[DEBUG]  DEBUG INIT: Restauré outgoing_if='%s', loopback=%d\n", 
            output->config.outgoing_if, output->config.multicast_loopback);
     
     output->instance = NULL;
@@ -149,7 +149,7 @@ int aes67_output_init(aes67_output_t* output) {
     setsockopt(aes67_socket, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
     int loop = output->config.multicast_loopback ? 1 : 0;
     int ret_loop = setsockopt(aes67_socket, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
-    printf("🔧 AES67: Multicast loopback = %d, setsockopt result = %d (errno=%d)\n", 
+    printf("[CONFIG]  AES67: Multicast loopback = %d, setsockopt result = %d (errno=%d)\n", 
            loop, ret_loop, errno);
     int tos = (output->config.dscp & 0x3F) << 2; // DSCP to TOS
     setsockopt(aes67_socket, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
@@ -159,16 +159,16 @@ int aes67_output_init(aes67_output_t* output) {
         if (ifaddr.s_addr != INADDR_NONE) {
             int ret = setsockopt(aes67_socket, IPPROTO_IP, IP_MULTICAST_IF, &ifaddr, sizeof(ifaddr));
             if (ret == 0) {
-                printf("✅ AES67: Interface multicast configurée: %s\n", output->config.outgoing_if);
+                printf("[OK]  AES67: Interface multicast configurée: %s\n", output->config.outgoing_if);
             } else {
-                fprintf(stderr, "❌ AES67: Erreur setsockopt IP_MULTICAST_IF: %s (errno=%d)\n", 
+                fprintf(stderr, "[ERROR]  AES67: Erreur setsockopt IP_MULTICAST_IF: %s (errno=%d)\n", 
                         strerror(errno), errno);
             }
         } else {
-            fprintf(stderr, "❌ AES67: Adresse interface invalide: %s\n", output->config.outgoing_if);
+            fprintf(stderr, "[ERROR]  AES67: Adresse interface invalide: %s\n", output->config.outgoing_if);
         }
     } else {
-        printf("⚠️  AES67: Aucune interface configurée - utilisation interface par défaut\n");
+        printf("[WARN]   AES67: Aucune interface configurée - utilisation interface par défaut\n");
     }
     // Non-bloquant et timeout d'envoi pour éviter blocages à la fermeture
     int flags_nb = fcntl(aes67_socket, F_GETFL, 0);
@@ -257,7 +257,7 @@ int aes67_output_init(aes67_output_t* output) {
     // 🔍 DIAGNOSTIC: Afficher les détails de configuration
     uint8_t payload_type = (output->config.bit_depth == 16) ? 10 : 96;
     const char* format_name = (output->config.bit_depth == 16) ? "PCM16" : "L24";
-    printf("🔍 AES67 CONFIG: Format=%s, PayloadType=%d, Compatibilité=%s\n", 
+    printf("[DEBUG]  AES67 CONFIG: Format=%s, PayloadType=%d, Compatibilité=%s\n", 
            format_name, payload_type, 
            (payload_type == 10) ? "ÉLEVÉE (PCM16)" : "LIMITÉE (L24)");
 

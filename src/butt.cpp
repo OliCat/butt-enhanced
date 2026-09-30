@@ -1132,12 +1132,12 @@ int main(int argc, char *argv[]) {
   }
 
   DEBUG_LOG("Fill widgets with config data");
-  printf("🔍 BUTT: Avant fill_cfg_widgets(), headless=%d\n", g_headless_mode ? 1 : 0);
+  printf("DEBUG:  BUTT: Avant fill_cfg_widgets(), headless=%d\n", g_headless_mode ? 1 : 0);
   fflush(stdout);
   if (!g_headless_mode) {
     fill_cfg_widgets();
   }
-  printf("🔍 BUTT: Après fill_cfg_widgets()\n");
+  printf("DEBUG:  BUTT: Après fill_cfg_widgets()\n");
   fflush(stdout);
 
   if (!g_headless_mode) {
@@ -1198,7 +1198,7 @@ int main(int argc, char *argv[]) {
     fl_g->input_rec_mp3_highpass_width->when(FL_WHEN_ENTER_KEY | FL_WHEN_RELEASE);
   }
   
-  printf("🔍 BUTT: Après configuration widgets FLTK\n");
+  printf("DEBUG:  BUTT: Après configuration widgets FLTK\n");
   fflush(stdout);
 
   DEBUG_LOG("Launching final event handler");
@@ -1208,15 +1208,15 @@ int main(int argc, char *argv[]) {
     
 #ifdef __APPLE__
     // Sur macOS, démarrer une RunLoop pour que PortAudio/CoreAudio fonctionne
-    printf("🔍 BUTT: Démarrage de la RunLoop macOS pour PortAudio\n");
+    printf("DEBUG:  BUTT: Démarrage de la RunLoop macOS pour PortAudio\n");
     fflush(stdout);
     if (macos_runloop_start() != 0) {
-      printf("❌ BUTT: Échec démarrage RunLoop macOS\n");
+      printf("ERROR:  BUTT: Échec démarrage RunLoop macOS\n");
       return 1;
     }
 #endif
     
-    printf("🔍 BUTT: Avant headless_event_loop_run()\n");
+    printf("DEBUG:  BUTT: Avant headless_event_loop_run()\n");
     fflush(stdout);
 
     // Request shutdown on SIGINT/SIGTERM is handled via g_shutdown_requested
@@ -1224,12 +1224,12 @@ int main(int argc, char *argv[]) {
 
     ret_gui = headless_event_loop_run();
     
-    printf("🔍 BUTT: Après headless_event_loop_run(), ret=%d\n", ret_gui);
+    printf("DEBUG:  BUTT: Après headless_event_loop_run(), ret=%d\n", ret_gui);
     fflush(stdout);
     
 #ifdef __APPLE__
     // Arrêter la RunLoop macOS
-    printf("🔍 BUTT: Arrêt de la RunLoop macOS\n");
+    printf("DEBUG:  BUTT: Arrêt de la RunLoop macOS\n");
     fflush(stdout);
     macos_runloop_stop();
 #endif

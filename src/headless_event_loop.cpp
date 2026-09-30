@@ -65,7 +65,7 @@ int headless_add_timeout(double seconds, timer_callback_t callback,
 int headless_add_repeating_timeout(double seconds, timer_callback_t callback,
                                    void *userdata) {
   int id = add_timer_internal(seconds, callback, userdata, true);
-  printf("🔍 HEADLESS_ADD_REPEATING: Timer créé avec ID=%d, seconds=%.3f, repeating=true\n", id, seconds);
+  printf("[DEBUG]  HEADLESS_ADD_REPEATING: Timer créé avec ID=%d, seconds=%.3f, repeating=true\n", id, seconds);
   fflush(stdout);
   return id;
 }
@@ -89,12 +89,12 @@ int headless_inject_command(timer_callback_t callback, void *userdata) {
 bool headless_is_running(void) { return g_running; }
 
 int headless_event_loop_run(void) {
-  printf("🔍 HEADLESS_LOOP: Démarrage de la boucle d'événements\n");
+  printf("[DEBUG]  HEADLESS_LOOP: Démarrage de la boucle d'événements\n");
   fflush(stdout);
   
   g_running = true;
   
-  printf("🔍 HEADLESS_LOOP: Boucle démarrée, g_running=%d\n", g_running ? 1 : 0);
+  printf("[DEBUG]  HEADLESS_LOOP: Boucle démarrée, g_running=%d\n", g_running ? 1 : 0);
   fflush(stdout);
 
   while (g_running) {
@@ -123,11 +123,11 @@ int headless_event_loop_run(void) {
       timer_loop_count++;
       
       if (first_log || timer_loop_count % 100 == 0) { // Log au début et toutes les secondes
-        printf("🔍 HEADLESS_LOOP: Itération #%d, %d timers actifs\n", timer_loop_count, (int)g_timers.size());
+        printf("[DEBUG]  HEADLESS_LOOP: Itération #%d, %d timers actifs\n", timer_loop_count, (int)g_timers.size());
         for (const auto& t : g_timers) {
           auto now = std::chrono::steady_clock::now();
           auto time_until_fire = std::chrono::duration<double>(t.next_fire - now).count();
-          printf("🔍 HEADLESS_LOOP:   Timer ID=%d, repeating=%d, active=%d, time_until_fire=%.3fs\n",
+          printf("[DEBUG]  HEADLESS_LOOP:   Timer ID=%d, repeating=%d, active=%d, time_until_fire=%.3fs\n",
                  t.id, t.repeating ? 1 : 0, t.active ? 1 : 0, time_until_fire);
         }
         fflush(stdout);
@@ -143,7 +143,7 @@ int headless_event_loop_run(void) {
         if (now >= it->next_fire) {
           static int timer_fire_count = 0;
           timer_fire_count++;
-          printf("🔍 HEADLESS_LOOP: Timer #%d à déclencher (ID=%d, repeating=%d, callback=%p)\n", 
+          printf("[DEBUG]  HEADLESS_LOOP: Timer #%d à déclencher (ID=%d, repeating=%d, callback=%p)\n", 
                  timer_fire_count, it->id, it->repeating ? 1 : 0, (void*)it->callback);
           fflush(stdout);
           
@@ -169,10 +169,10 @@ int headless_event_loop_run(void) {
     
     // Fire callbacks OUTSIDE the mutex to avoid deadlock
     for (const auto& cb_pair : callbacks_to_fire) {
-      printf("🔍 HEADLESS_LOOP: Appel du callback %p...\n", (void*)cb_pair.first);
+      printf("[DEBUG]  HEADLESS_LOOP: Appel du callback %p...\n", (void*)cb_pair.first);
       fflush(stdout);
       cb_pair.first(cb_pair.second);
-      printf("🔍 HEADLESS_LOOP: Callback terminé\n");
+      printf("[DEBUG]  HEADLESS_LOOP: Callback terminé\n");
       fflush(stdout);
     }
 

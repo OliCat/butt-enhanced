@@ -298,11 +298,11 @@ void vu_meter_timer(void *) {
   if (call_count % 20 == 0) {
     extern PaStream *stream;
     int is_active = Pa_IsStreamActive(stream);
-    printf("🔍 VU_TIMER: appel #%d, pa_new_frames=%d, stream_active=%d, headless=%d\n", 
+    printf("[DEBUG]  VU_TIMER: appel #%d, pa_new_frames=%d, stream_active=%d, headless=%d\n", 
            call_count, pa_new_frames ? 1 : 0, is_active, g_headless_mode ? 1 : 0);
     fflush(stdout);
   } else if (call_count <= 5) {
-    printf("🔍 VU_TIMER: appel #%d, pa_new_frames=%d, headless=%d\n", 
+    printf("[DEBUG]  VU_TIMER: appel #%d, pa_new_frames=%d, headless=%d\n", 
            call_count, pa_new_frames ? 1 : 0, g_headless_mode ? 1 : 0);
     fflush(stdout);
   }
@@ -377,7 +377,7 @@ void vu_meter_timer(void *) {
       // En mode headless, le timer est répétitif donc il continue automatiquement
       // Pas besoin de se ré-enregistrer, le timer répétitif le fait automatiquement
       if (g_stop_vu_meter_timer == 1) {
-        printf("🔍 VU_TIMER: Arrêt du timer demandé\n");
+        printf("[DEBUG]  VU_TIMER: Arrêt du timer demandé\n");
         fflush(stdout);
         g_vu_meter_timer_is_active = 0;
         // Le timer sera supprimé automatiquement quand il sera marqué comme inactif

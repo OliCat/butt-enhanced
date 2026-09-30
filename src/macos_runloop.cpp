@@ -22,7 +22,7 @@ static CFRunLoopRef main_runloop = NULL;
 // Thread qui exécute la RunLoop macOS
 static void* runloop_thread_func(void* arg) {
     @autoreleasepool {
-        printf("🔍 MACOS_RUNLOOP: Démarrage de la RunLoop\n");
+        printf("[DEBUG]  MACOS_RUNLOOP: Démarrage de la RunLoop\n");
         fflush(stdout);
         
         // Obtenir la RunLoop du thread courant
@@ -39,7 +39,7 @@ static void* runloop_thread_func(void* arg) {
         // Elle tournera jusqu'à ce qu'on appelle CFRunLoopStop()
         CFRunLoopRun();
         
-        printf("🔍 MACOS_RUNLOOP: RunLoop arrêtée\n");
+        printf("[DEBUG]  MACOS_RUNLOOP: RunLoop arrêtée\n");
         fflush(stdout);
         
         CFRelease(source);
@@ -53,15 +53,15 @@ extern "C" {
 
 int macos_runloop_start(void) {
     if (runloop_running) {
-        printf("⚠️  MACOS_RUNLOOP: RunLoop déjà démarrée\n");
+        printf("[WARN]   MACOS_RUNLOOP: RunLoop déjà démarrée\n");
         return -1;
     }
     
-    printf("🔍 MACOS_RUNLOOP: Création du thread RunLoop\n");
+    printf("[DEBUG]  MACOS_RUNLOOP: Création du thread RunLoop\n");
     fflush(stdout);
     
     if (pthread_create(&runloop_thread, NULL, runloop_thread_func, NULL) != 0) {
-        printf("❌ MACOS_RUNLOOP: Échec création thread\n");
+        printf("[ERROR]  MACOS_RUNLOOP: Échec création thread\n");
         return -1;
     }
     
@@ -73,11 +73,11 @@ int macos_runloop_start(void) {
     }
     
     if (!runloop_running) {
-        printf("❌ MACOS_RUNLOOP: Timeout démarrage RunLoop\n");
+        printf("[ERROR]  MACOS_RUNLOOP: Timeout démarrage RunLoop\n");
         return -1;
     }
     
-    printf("✅ MACOS_RUNLOOP: RunLoop démarrée avec succès\n");
+    printf("[OK]  MACOS_RUNLOOP: RunLoop démarrée avec succès\n");
     fflush(stdout);
     return 0;
 }
@@ -87,13 +87,13 @@ void macos_runloop_stop(void) {
         return;
     }
     
-    printf("🔍 MACOS_RUNLOOP: Arrêt de la RunLoop\n");
+    printf("[DEBUG]  MACOS_RUNLOOP: Arrêt de la RunLoop\n");
     fflush(stdout);
     
     CFRunLoopStop(main_runloop);
     pthread_join(runloop_thread, NULL);
     
-    printf("✅ MACOS_RUNLOOP: RunLoop arrêtée\n");
+    printf("[OK]  MACOS_RUNLOOP: RunLoop arrêtée\n");
     fflush(stdout);
 }
 
