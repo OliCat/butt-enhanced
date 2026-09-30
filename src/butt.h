@@ -19,26 +19,26 @@
 #include "config.h"
 
 #ifdef BUILD_CLIENT
- #define DEBUG_LOG(str) ""
+#define DEBUG_LOG(str) ""
 #endif
 
 #ifndef BUILD_CLIENT
-#include "timer.h"
-#include "lame_encode.h"
-#include "vorbis_encode.h"
-#include "opus_encode.h"
-#include "flac_encode.h"
 #include "aac_encode.h"
 #include "fl_funcs.h"
+#include "flac_encode.h"
+#include "lame_encode.h"
+#include "opus_encode.h"
 #include "stereo_tool.h"
+#include "timer.h"
+#include "vorbis_encode.h"
 
 extern int g_print_debug_info;
-#define DEBUG_LOG(str)                                                                                                                                         \
-    do {                                                                                                                                                       \
-        if (g_print_debug_info == 1) {                                                                                                                         \
-            write_log(str, "butt_debug.txt");                                                                                                                  \
-        }                                                                                                                                                      \
-    } while (0)
+#define DEBUG_LOG(str)                                                         \
+  do {                                                                         \
+    if (g_print_debug_info == 1) {                                             \
+      write_log(str, "butt_debug.txt");                                        \
+    }                                                                          \
+  } while (0)
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -50,6 +50,7 @@ extern bool connected;  // TRUE if butt is connected to server
 extern bool disconnect; // TRUE if butt should disconnect
 extern bool streaming;
 extern bool try_to_connect;
+extern int g_headless_mode;
 
 extern int stream_socket;
 extern double kbytes_sent;

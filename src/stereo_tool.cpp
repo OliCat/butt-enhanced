@@ -38,8 +38,9 @@ static int (*stereoTool_GetSoftwareVersion_ptr)(void) = NULL;
 static int (*stereoTool_GetApiVersion_ptr)(void) = NULL;
 static bool (*stereoTool_GetUnlicensedUsedFeatures_ptr)(gStereoTool* st_instance, char* buffer, int buffersize) = NULL;
 
-// Get the bundle's Framework directory path
+// Get the bundle's Framework directory path (macOS only)
 static char* get_bundle_framework_path(void) {
+#ifdef __APPLE__
     static char bundle_path[1024];
     
     // Get the executable path
@@ -54,6 +55,7 @@ static char* get_bundle_framework_path(void) {
             return bundle_path;
         }
     }
+#endif
     return NULL;
 }
 
@@ -63,24 +65,48 @@ static int load_stereo_tool_library(void) {
         return 0; // Already loaded
     }
     
-    // Get bundle framework path
+    // Determine library extension based on platform
+#ifdef __APPLE__
+    const char* lib_ext = ".dylib";
+    const char* lib_name = "libStereoTool64.dylib";
+    const char* lib_name_alt = "libStereoTool.dylib";
+#else
+    // Linux
+    const char* lib_ext = ".so";
+    const char* lib_name = "libStereoTool64.so";
+    const char* lib_name_alt = "libStereoTool.so";
+#endif
+    
+    // Get bundle framework path (macOS only)
     char* bundle_fw_path = get_bundle_framework_path();
     char bundle_lib_path[1024];
     if (bundle_fw_path) {
-        snprintf(bundle_lib_path, sizeof(bundle_lib_path), "%s/libStereoTool64.dylib", bundle_fw_path);
+        snprintf(bundle_lib_path, sizeof(bundle_lib_path), "%s/%s", bundle_fw_path, lib_name);
     }
     
-    // Try to load the library - Bundle first, then development paths
+    // Try to load the library - Bundle first, then system paths
     const char* lib_paths[] = {
         bundle_fw_path ? bundle_lib_path : NULL,
+#ifdef __APPLE__
         "../libStereoTool_992/libStereoTool64.dylib",
         "../libStereoTool_1051/lib/macOS/Universal/64/libStereoTool_64.dylib",
         "/usr/local/lib/libStereoTool.dylib",
         "/opt/homebrew/lib/libStereoTool.dylib",
+#else
+        // Linux paths
+        "/usr/lib/libStereoTool64.so",
+        "/usr/local/lib/libStereoTool64.so",
+        "/usr/lib/x86_64-linux-gnu/libStereoTool64.so",
+        "/usr/lib/libStereoTool.so",
+        "/usr/local/lib/libStereoTool.so",
+        "../libStereoTool_992/libStereoTool64.so",
+        "../libStereoTool_1051/lib/Linux/x86_64/libStereoTool64.so",
+#endif
         NULL
     };
     
     for (int i = 0; lib_paths[i]; i++) {
+        if (lib_paths[i] == NULL) continue;
         st_library = dlopen(lib_paths[i], RTLD_LAZY);
         if (st_library) {
             char info_msg[256];
@@ -338,14 +364,7 @@ int stereo_tool_load_preset(stereo_tool_t *st, const char *preset_file) {
 }
 
 int stereo_tool_process_samples(stereo_tool_t *st, float *samples, int num_samples) {
-    static int process_debug_counter = 0;
-    
     if (!st || !samples || num_samples <= 0) {
-        if (process_debug_counter == 0) {
-            printf("DEBUG: stereo_tool_process_samples() - Invalid params: st=%p, samples=%p, num_samples=%d\n", 
-                   st, samples, num_samples);
-            fflush(stdout);
-        }
         return -1;
     }
     
@@ -353,20 +372,8 @@ int stereo_tool_process_samples(stereo_tool_t *st, float *samples, int num_sampl
     pthread_mutex_lock(&st->mutex);
     
     if (st->status != STEREO_TOOL_ENABLED || !st->instance || !stereoTool_Process_ptr) {
-        if (process_debug_counter == 0) {
-            printf("DEBUG: stereo_tool_process_samples() - Not ready: status=%d, instance=%p, process_ptr=%p\n", 
-                   st->status, st->instance, stereoTool_Process_ptr);
-            fflush(stdout);
-        }
         pthread_mutex_unlock(&st->mutex);
         return -1;
-    }
-    
-    process_debug_counter++;
-    if (process_debug_counter == 100) {
-        printf("DEBUG: stereo_tool_process_samples() - Processing %d samples\n", num_samples);
-        fflush(stdout);
-        process_debug_counter = 0;
     }
     
     // Process samples with StereoTool

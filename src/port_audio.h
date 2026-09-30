@@ -21,8 +21,8 @@
 
 #include <portaudio.h>
 
-#include "lame_encode.h"
 #include "dsp.hpp"
+#include "lame_encode.h"
 
 #define SND_MAX_DEVICES (256)
 
@@ -33,22 +33,23 @@ extern DSPEffects *streaming_dsp;
 extern DSPEffects *recording_dsp;
 
 typedef struct {
-    char *name;
-    int dev_id;
-    int sr_list[12]; // 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 0
-    int num_of_sr;
-    int num_of_channels;
-    int left_ch;
-    int right_ch;
-    int is_asio;
+  char *name;
+  int dev_id;
+  int sr_list[12]; // 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100,
+                   // 48000, 88200, 96000, 0
+  int num_of_sr;
+  int num_of_channels;
+  int left_ch;
+  int right_ch;
+  int is_asio;
 } snd_dev_t;
 
 enum {
-    SND_STREAM = 0,
-    SND_REC = 1,
+  SND_STREAM = 0,
+  SND_REC = 1,
 };
 
-extern bool pa_new_frames;
+extern volatile bool pa_new_frames;
 extern bool reconnect;
 extern bool next_file;
 extern bool silence_detected;
@@ -83,10 +84,12 @@ void snd_print_devices(void);
 int snd_write_buf(void);
 void snd_reset_samplerate_conv(int rec_or_stream);
 
-int snd_callback(const void *input, void *output, unsigned long frameCount, const PaStreamCallbackTimeInfo *timeInfo, PaStreamCallbackFlags statusFlags,
-                 void *userData);
-int snd_callback2(const void *input, void *output, unsigned long frameCount, const PaStreamCallbackTimeInfo *timeInfo, PaStreamCallbackFlags statusFlags,
-                  void *userData);
+int snd_callback(const void *input, void *output, unsigned long frameCount,
+                 const PaStreamCallbackTimeInfo *timeInfo,
+                 PaStreamCallbackFlags statusFlags, void *userData);
+int snd_callback2(const void *input, void *output, unsigned long frameCount,
+                  const PaStreamCallbackTimeInfo *timeInfo,
+                  PaStreamCallbackFlags statusFlags, void *userData);
 
 void snd_reset_streaming_compressor(void);
 void snd_reset_recording_compressor(void);

@@ -7,6 +7,10 @@
 
 #include "currentTrack.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 static DBusError err;
 static DBusConnection *conn = NULL;
 
@@ -258,3 +262,7 @@ currentTrackFunction getCurrentTrackFunctionFromId(int i)
         return NULL;
     }
 }
+
+#ifdef __cplusplus
+}
+#endif

@@ -1,6 +1,8 @@
 #ifndef BLACKHOLE_OUTPUT_H
 #define BLACKHOLE_OUTPUT_H
 
+#ifdef __APPLE__
+
 #include <CoreAudio/CoreAudio.h>
 #include <AudioToolbox/AudioToolbox.h>
 #include <AudioUnit/AudioUnit.h>
@@ -66,6 +68,8 @@ private:
         AudioBufferList* ioData
     );
 };
+
+#endif // __APPLE__
 
 #endif // BLACKHOLE_OUTPUT_H
 

@@ -266,40 +266,24 @@ int aes67_output_init(aes67_output_t* output) {
 
 // Envoi de données audio via AES67
 int aes67_output_send(aes67_output_t* output, const void* audio_data, size_t data_size) {
-    static int send_counter = 0;
-    
     if (!output || !output->initialized || !audio_data || data_size == 0) {
-        if (send_counter < 3) {
-            printf("❌ SEND: Invalid params (output=%p, init=%d, data=%p, size=%zu)\n",
-                   output, output ? output->initialized : 0, audio_data, data_size);
-            send_counter++;
-        }
         return -1;
     }
 
     if (!output->config.active) {
-        if (send_counter < 3) {
-            printf("⚠️  SEND: AES67 not active (config.active=false)\n");
-            send_counter++;
-        }
         return 0; // Sortie désactivée, pas d'erreur
     }
 
     // Écrire les données float interleavées dans le ringbuffer
     ringbuf_t* rb = (ringbuf_t*)output->input_rb_handle;
-    int written = rb_write(rb, (char*)audio_data, (unsigned int)data_size);
-    
-    if (send_counter < 5) {
-        int filled = rb_filled(rb);
-        printf("✅ SEND: Wrote %zu bytes to ringbuffer, result=%d, filled=%d\n",
-               data_size, written, filled);
-        send_counter++;
+    if (rb) {
+        rb_write(rb, (char*)audio_data, (unsigned int)data_size);
     }
-    
+
     return 0;
 }
 
-// Thread d'envoi
+// Thread d'envoi AES67 (émission RTP isochrone continue)
 static void* aes67_sender_thread(void* arg) {
     aes67_output_t* output = (aes67_output_t*)arg;
     size_t float_block_bytes = output->samples_per_packet * output->config.channels * sizeof(float);
@@ -311,129 +295,42 @@ static void* aes67_sender_thread(void* arg) {
     dest_addr.sin_port = htons(output->config.destination_port);
     dest_addr.sin_addr.s_addr = inet_addr(output->config.destination_ip);
 
-    printf("🎯 AES67 SENDER THREAD: Démarré (float_block_bytes=%zu)\n", float_block_bytes);
+    // Durée nominale du paquet en nanosecondes (ex: 1.0ms = 1_000_000 ns)
+    float duration_ms = (output->config.packet_duration_ms > 0.0f) ? output->config.packet_duration_ms : 1.0f;
+    uint64_t packet_duration_ns = (uint64_t)(duration_ms * 1000000.0f);
+    if (packet_duration_ns == 0) packet_duration_ns = 1000000ULL;
 
-    // Attente avec vérification rapide du flag sender_running
-    static int debug_counter = 0;
+    uint64_t target_time_ns = audio_get_monotonic_time_ns();
+
     while (output->sender_running) {
+        if (!output->config.active) {
+            usleep(10000); // 10ms d'attente quand inactif
+            target_time_ns = audio_get_monotonic_time_ns(); // Reset target_time à la reprise
+            continue;
+        }
+
         ringbuf_t* rb = (ringbuf_t*)output->input_rb_handle;
-        int filled = rb_filled(rb);
-        bool active = output->config.active;
-        
-        if (debug_counter < 10) {
-            printf("🔍 SENDER: filled=%d, need=%zu, active=%d\n", filled, float_block_bytes, active);
-            debug_counter++;
+        int filled = rb ? rb_filled(rb) : 0;
+
+        if (filled >= (int)float_block_bytes) {
+            // Lecture nominale d'un bloc complet depuis le ringbuffer
+            rb_read_len(rb, (char*)output->float_packet_buffer, (unsigned int)float_block_bytes);
+        } else if (filled > 0) {
+            // Données partielles : lecture puis complétion par du silence
+            rb_read_len(rb, (char*)output->float_packet_buffer, (unsigned int)filled);
+            memset((char*)output->float_packet_buffer + filled, 0, float_block_bytes - (size_t)filled);
+        } else {
+            // Silence complet (absence de données ou blanc antenne) : émission de zéros
+            memset(output->float_packet_buffer, 0, float_block_bytes);
         }
-        
-        if (!active) {
-            // Vérifier sender_running fréquemment pour sortie rapide
-            usleep(10000); // 10ms au lieu de 1ms pour réduire la charge CPU
-            continue;
-        }
-        
-        // 🔧 CORRECTION: Envoyer même si le buffer n'est pas plein
-        // Attendre un minimum de données mais ne pas bloquer indéfiniment
-        if (filled < (int)float_block_bytes) {
-            if (filled > 0) {
-                // Il y a des données partielles, les traiter
-                printf("🔍 SENDER: Données partielles disponibles: %d/%zu bytes\n", filled, float_block_bytes);
-            } else {
-                // Aucune donnée, attendre un peu
-                usleep(1000); // 1ms
-                continue;
-            }
-        }
-        
-        // 🔧 CORRECTION: Vérifier que les données ne sont pas toutes nulles
-        // Lire temporairement les données pour vérifier leur contenu
-        static float temp_check_buffer[192]; // 384 bytes / 2 (float)
-        size_t bytes_to_read = (filled >= (int)float_block_bytes) ? float_block_bytes : filled;
-        rb_read_len(rb, (char*)temp_check_buffer, (unsigned int)bytes_to_read);
-        
-        // Remplir le reste avec du silence si nécessaire
-        if (bytes_to_read < float_block_bytes) {
-            memset((char*)temp_check_buffer + bytes_to_read, 0, float_block_bytes - bytes_to_read);
-        }
-        
-        // Vérifier si les données contiennent de l'audio
-        bool has_audio = false;
-        for (size_t i = 0; i < samples_block_total && i < 100; i++) {
-            if (fabs(temp_check_buffer[i]) > 0.0001f) {
-                has_audio = true;
-                break;
-            }
-        }
-        
-        if (!has_audio) {
-            // Pas d'audio, ne pas remettre dans le ringbuffer (cela causerait des boucles)
-            // Juste attendre un peu et continuer
-            usleep(1000); // 1ms
-            continue;
-        }
-        
-        // Audio présent, copier vers le buffer de traitement
-        memcpy(output->float_packet_buffer, temp_check_buffer, float_block_bytes);
-        
-        // 🔍 DIAGNOSTIC: Confirmer que l'audio est détecté
-        static int audio_detected_counter = 0;
-        if (audio_detected_counter < 5) {
-            float max_audio = 0.0f;
-            for (size_t i = 0; i < samples_block_total && i < 100; i++) {
-                if (fabs(temp_check_buffer[i]) > max_audio) {
-                    max_audio = fabs(temp_check_buffer[i]);
-                }
-            }
-            printf("🔍 AUDIO DETECTED %d: max_audio=%.6f, samples=%zu\n", 
-                   audio_detected_counter, max_audio, samples_block_total);
-            audio_detected_counter++;
-        }
-        
-        if (debug_counter == 10) {
-            printf("📤 SENDER: Audio détecté ! Processing %zu bytes and sending RTP...\n", float_block_bytes);
-            debug_counter++;
-        }
-        
-        // 🔍 DIAGNOSTIC: Log périodique pour confirmer l'envoi continu
-        static int continuous_send_counter = 0;
-        if (continuous_send_counter % 100 == 0) {
-            printf("🔄 SENDER: Envoi continu - paquet #%d\n", continuous_send_counter);
-        }
-        continuous_send_counter++;
 
         // Mise à jour du mini-PLL si activé
-        static uint64_t pll_last_correction_time = 0;
-        static double accumulated_correction_samples = 0.0;
-        
         if (cfg.audio_perf.pll_enabled) {
             uint64_t timestamp_ns = audio_get_monotonic_time_ns();
             audio_pll_update(&aes67_pll, timestamp_ns, output->samples_per_packet);
-            
-            // Appliquer la correction PLL au timestamp RTP de façon progressive
-            double correction_ppm = audio_pll_get_correction_ppm(&aes67_pll);
-            
-            // Appliquer la correction si elle est significative (> 1 PPM)
-            if (fabs(correction_ppm) > 1.0) {
-                // Calculer la correction en échantillons pour ce paquet
-                double correction_samples_per_packet = output->samples_per_packet * (correction_ppm * 1e-6);
-                accumulated_correction_samples += correction_samples_per_packet;
-                
-                // Appliquer une correction entière quand on a accumulé assez
-                if (fabs(accumulated_correction_samples) >= 1.0) {
-                    int correction_samples = (int)round(accumulated_correction_samples);
-                    accumulated_correction_samples -= correction_samples;
-                    
-                    // Log des corrections importantes seulement
-                    if (abs(correction_samples) > 0 && 
-                        (timestamp_ns - pll_last_correction_time) > 5000000000ULL) { // 5 secondes
-                        printf("AES67 PLL: Correction appliquée: %+d échantillons (%.2f PPM)\n", 
-                               correction_samples, correction_ppm);
-                        pll_last_correction_time = timestamp_ns;
-                    }
-                }
-            }
         }
 
-        // Conversion optimisée avec vDSP
+        // Conversion optimisée avec vDSP (Float -> PCM16 ou L24)
         if (output->config.bit_depth == 16) {
             audio_convert_float_to_pcm16_vdsp((const float*)output->float_packet_buffer, 
                                              (int16_t*)output->output_buffer, 
@@ -444,56 +341,14 @@ static void* aes67_sender_thread(void* arg) {
                                            samples_block_total, &aes67_convert_config);
         }
 
-        // 🔍 DIAGNOSTIC: Vérifier la qualité de la conversion audio
-        static int diagnostic_counter = 0;
-        if (diagnostic_counter < 20) {
-            // Vérifier les données d'entrée (float)
-            float* input_samples = (float*)output->float_packet_buffer;
-            float max_input = 0.0f, min_input = 0.0f;
-            for (size_t i = 0; i < samples_block_total && i < 100; i++) {
-                if (input_samples[i] > max_input) max_input = input_samples[i];
-                if (input_samples[i] < min_input) min_input = input_samples[i];
-            }
-            
-            // Vérifier les données de sortie (PCM)
-            if (output->config.bit_depth == 16) {
-                int16_t* output_samples = (int16_t*)output->output_buffer;
-                int16_t max_output = 0, min_output = 0;
-                for (size_t i = 0; i < samples_block_total && i < 100; i++) {
-                    if (output_samples[i] > max_output) max_output = output_samples[i];
-                    if (output_samples[i] < min_output) min_output = output_samples[i];
-                }
-                printf("🔍 DIAGNOSTIC %d: Input float [%.6f, %.6f] → Output PCM16 [%d, %d]\n", 
-                       diagnostic_counter, min_input, max_input, min_output, max_output);
-            } else {
-                uint8_t* output_bytes = (uint8_t*)output->output_buffer;
-                printf("🔍 DIAGNOSTIC %d: Input float [%.6f, %.6f] → Output L24 bytes [%02x %02x %02x, %02x %02x %02x]\n", 
-                       diagnostic_counter, min_input, max_input, 
-                       output_bytes[0], output_bytes[1], output_bytes[2],
-                       output_bytes[3], output_bytes[4], output_bytes[5]);
-            }
-            diagnostic_counter++;
-        }
-
+        // Construction de l'en-tête RTP standard (RFC 3550)
         rtp_header_t* hdr = (rtp_header_t*)output->packet_buffer;
         memset(hdr, 0, sizeof(*hdr));
         uint8_t payload_type = (output->config.bit_depth == 16) ? 10 : 96;
         hdr->first_word = htons((2 << 14) | (payload_type << 0));
         hdr->sequence_number = htons(aes67_sequence_number++);
-        
-        // Le timestamp RTP doit TOUJOURS progresser linéairement
-        // PTP peut être utilisé pour synchroniser l'horloge, mais pas pour écraser le timestamp à chaque paquet
         hdr->timestamp = htonl(aes67_timestamp);
         hdr->ssrc = htonl(0x12345678);
-
-        // 🔍 DIAGNOSTIC: Vérifier les en-têtes RTP
-        static int rtp_diagnostic_counter = 0;
-        if (rtp_diagnostic_counter < 10) {
-            printf("🔍 RTP HEADER %d: PT=%d, Seq=%d, TS=%u, SSRC=0x%08x\n", 
-                   rtp_diagnostic_counter, payload_type, ntohs(hdr->sequence_number), 
-                   ntohl(hdr->timestamp), ntohl(hdr->ssrc));
-            rtp_diagnostic_counter++;
-        }
 
         size_t payload_bytes = (output->config.bit_depth == 16)
                                  ? samples_block_total * 2
@@ -504,46 +359,32 @@ static void* aes67_sender_thread(void* arg) {
         size_t packet_size = sizeof(rtp_header_t) + payload_bytes;
         ssize_t sent = sendto(aes67_socket, output->packet_buffer, packet_size, 0,
                               (struct sockaddr*)&dest_addr, sizeof(dest_addr));
-        
-        static int send_packet_counter = 0;
-        if (send_packet_counter < 10) {
-            if (sent < 0) {
-                printf("❌ SENDTO ERROR: errno=%d (%s), seq=%d, ts=%u\n",
-                       errno, strerror(errno), ntohs(hdr->sequence_number), ntohl(hdr->timestamp));
-            } else {
-                printf("📡 SENDTO: packet_size=%zu, sent=%zd, seq=%d, ts=%u, payload_bytes=%zu\n",
-                       packet_size, sent, ntohs(hdr->sequence_number), ntohl(hdr->timestamp), payload_bytes);
-                
-                // 🔍 DIAGNOSTIC: Vérifier le contenu du paquet envoyé
-                if (send_packet_counter < 3) {
-                    uint8_t* packet_data = (uint8_t*)output->packet_buffer;
-                    printf("🔍 PACKET DATA %d: Header[0-11]=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
-                           send_packet_counter,
-                           packet_data[0], packet_data[1], packet_data[2], packet_data[3],
-                           packet_data[4], packet_data[5], packet_data[6], packet_data[7],
-                           packet_data[8], packet_data[9], packet_data[10], packet_data[11]);
-                    printf("🔍 PACKET DATA %d: Payload[0-23]=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
-                           send_packet_counter,
-                           packet_data[12], packet_data[13], packet_data[14], packet_data[15],
-                           packet_data[16], packet_data[17], packet_data[18], packet_data[19],
-                           packet_data[20], packet_data[21], packet_data[22], packet_data[23],
-                           packet_data[24], packet_data[25], packet_data[26], packet_data[27],
-                           packet_data[28], packet_data[29], packet_data[30], packet_data[31],
-                           packet_data[32], packet_data[33], packet_data[34], packet_data[35]);
-                }
-            }
-            send_packet_counter++;
-        }
-        
+
         if (sent >= 0) {
             output->packets_sent++;
             output->bytes_sent += (unsigned long long)sent;
-            aes67_timestamp += (uint32_t)output->samples_per_packet;
+        }
+
+        // Le timestamp RTP progresse de manière continue et linéaire
+        aes67_timestamp += (uint32_t)output->samples_per_packet;
+
+        // Pacing régulier haute précision (1ms)
+        target_time_ns += packet_duration_ns;
+        uint64_t now_ns = audio_get_monotonic_time_ns();
+
+        if (target_time_ns > now_ns) {
+            uint64_t sleep_ns = target_time_ns - now_ns;
+            struct timespec ts;
+            ts.tv_sec = (time_t)(sleep_ns / 1000000000ULL);
+            ts.tv_nsec = (long)(sleep_ns % 1000000000ULL);
+            nanosleep(&ts, &ts);
+        } else if (now_ns > target_time_ns + 50000000ULL) {
+            // Retard > 50ms (ex: suspension de machine) : resynchroniser target_time pour éviter les rafales
+            target_time_ns = now_ns;
         }
     }
 
-    output->sender_running = false; // Signaler la fin du thread
-    printf("AES67: Thread sender terminé proprement\n");
+    output->sender_running = false;
     return NULL;
 }
 
