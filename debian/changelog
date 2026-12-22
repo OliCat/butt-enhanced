@@ -1,3 +1,13 @@
+butt-enhanced (1.45.0-enhanced-2) unstable; urgency=medium
+
+  * Web UI React embarquée (/usr/share/butt/web-ui) servie automatiquement par Mongoose
+  * Mode Headless (-H) avec arrêt propre (SIGINT/SIGTERM) et unité systemd dédiée
+  * Sortie AES67 Unicast/Multicast, pacing anti-rafale, TTL=1/DSCP=0 et SDP RFC 4566
+  * Télémétrie Broadcast 20Hz : métriques AES67/PTP, santé Icecast et détecteur de silence
+  * Compatibilité Linux StereoTool (_ST_LINUX, -ldl, BUTT_STEREOTOOL_LIB) et Debian 12/13
+
+ -- Radio Cause Commune <contact@causecommune.fm>  Mon, 16 Nov 2026 11:35:00 +0100
+
 butt-enhanced (1.45.0-enhanced-1) unstable; urgency=medium
 
   * Version enhanced avec support AES67 et StereoTool SDK

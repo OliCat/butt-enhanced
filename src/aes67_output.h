@@ -50,10 +50,16 @@ typedef struct {
     bool sender_running;
     size_t samples_per_packet; // par canal (1 ms)
 
-    // Métriques simples
+    // Métriques broadcast & télémétrie
     unsigned long long packets_sent;
     unsigned long long bytes_sent;
+    unsigned long long send_errors;
+    unsigned long long rb_underruns;
     double last_interval_us;
+    double jitter_us;
+    double current_pps;
+    double current_kbps;
+    int last_errno;
     bool initialized;
 } aes67_output_t;
 
@@ -92,6 +98,7 @@ int aes67_output_stop_sap_announcements(aes67_output_t* output);
 
 // Fonction pour obtenir l'instance globale
 aes67_output_t* aes67_output_get_global_instance(void);
+bool aes67_is_multicast_ip(const char* ip);
 
 #ifdef __cplusplus
 }

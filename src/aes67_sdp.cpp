@@ -21,7 +21,7 @@ static const sdp_config_t default_sdp_config = {
     .connection_network_type = "IN",
     .connection_address_type = "IP4",
     .connection_address = "",
-    .connection_ttl = "32",
+    .connection_ttl = "1",
     .connection_address_count = "1",
     .session_start_time = 0,
     .session_end_time = 0,
@@ -40,7 +40,7 @@ static const sdp_config_t default_sdp_config = {
     .media_origin = "BUTT",
     .media_session = "AES67",
     .media_app = "Audio",
-    .media_ttl = "32",
+    .media_ttl = "1",
     .media_rsize = "0",
     .media_ssize = "0"
 };
@@ -202,13 +202,29 @@ int sdp_generate_session_description(sdp_state_t* sdp_state, const char* ip, int
     sdp += written;
     remaining -= written;
 
-    // Connexion (format standard AES67)
-    written = snprintf(sdp, remaining, 
-        "c=%s %s %s/%s\r\n",
-        sdp_state->config.connection_network_type,
-        sdp_state->config.connection_address_type,
-        sdp_state->config.connection_address,
-        sdp_state->config.connection_ttl);
+    // Déterminer si l'adresse IP cible est Multicast (224.0.0.0/4) ou Unicast
+    struct in_addr target_in;
+    bool is_multicast = false;
+    if (inet_pton(AF_INET, sdp_state->config.connection_address, &target_in) == 1) {
+        uint32_t host_ip = ntohl(target_in.s_addr);
+        is_multicast = (host_ip >= 0xE0000000U && host_ip <= 0xEFFFFFFFU);
+    }
+
+    // Connexion (RFC 4566 : /TTL uniquement en Multicast, interdit en Unicast)
+    if (is_multicast) {
+        written = snprintf(sdp, remaining, 
+            "c=%s %s %s/%s\r\n",
+            sdp_state->config.connection_network_type,
+            sdp_state->config.connection_address_type,
+            sdp_state->config.connection_address,
+            sdp_state->config.connection_ttl);
+    } else {
+        written = snprintf(sdp, remaining, 
+            "c=%s %s %s\r\n",
+            sdp_state->config.connection_network_type,
+            sdp_state->config.connection_address_type,
+            sdp_state->config.connection_address);
+    }
     sdp += written;
     remaining -= written;
 
@@ -262,15 +278,17 @@ int sdp_generate_session_description(sdp_state_t* sdp_state, const char* ip, int
     sdp += written;
     remaining -= written;
 
-    // Attributs spécifiques AES67 (source-filter, horloge)
-    char* real_ip = sdp_get_network_address();
-    written = snprintf(sdp, remaining, 
-        "a=source-filter:incl %s %s %s\r\n",
-        sdp_state->config.connection_address_type,
-        sdp_state->config.connection_address,
-        real_ip);
-    sdp += written;
-    remaining -= written;
+    // Attribut source-filter uniquement en mode Multicast (RFC 4570)
+    if (is_multicast) {
+        char* real_ip = sdp_get_network_address();
+        written = snprintf(sdp, remaining, 
+            "a=source-filter:incl %s %s %s\r\n",
+            sdp_state->config.connection_address_type,
+            sdp_state->config.connection_address,
+            real_ip);
+        sdp += written;
+        remaining -= written;
+    }
 
     // Indications horloge média et référence PTP (valeurs par défaut)
     written = snprintf(sdp, remaining,

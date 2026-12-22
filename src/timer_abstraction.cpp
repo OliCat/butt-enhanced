@@ -17,11 +17,6 @@ void butt_add_timeout(double seconds, void (*callback)(void *),
         headless_add_timeout(seconds, (timer_callback_t)callback, userdata);
     
     extern void vu_meter_timer(void *);
-    if (callback == vu_meter_timer) {
-      printf("[DEBUG]  TIMER_ADD: vu_meter_timer ajouté avec ID=%d, delay=%.3fs\n", id, seconds);
-      fflush(stdout);
-    }
-
     std::lock_guard<std::mutex> lock(g_timer_map_mutex);
     g_headless_timer_map[callback] = id;
   } else {
@@ -32,60 +27,29 @@ void butt_add_timeout(double seconds, void (*callback)(void *),
 void butt_repeat_timeout(double seconds, void (*callback)(void *),
                          void *userdata) {
   if (g_headless_mode) {
-    extern void vu_meter_timer(void *);
-    if (callback == vu_meter_timer) {
-      printf("[DEBUG]  TIMER_REPEAT: vu_meter_timer, suppression ancien timer\n");
-      fflush(stdout);
-    }
-    
     int old_timer_id = -1;
     // Remove existing timer for this callback if it exists
-    // (to avoid multiple timers for the same callback)
     {
       std::lock_guard<std::mutex> lock(g_timer_map_mutex);
       auto it = g_headless_timer_map.find(callback);
       if (it != g_headless_timer_map.end()) {
         old_timer_id = it->second;
-        if (callback == vu_meter_timer) {
-          printf("[DEBUG]  TIMER_REPEAT: Ancien timer ID=%d trouvé\n", old_timer_id);
-          fflush(stdout);
-        }
         g_headless_timer_map.erase(it);
-      } else {
-        if (callback == vu_meter_timer) {
-          printf("[DEBUG]  TIMER_REPEAT: Aucun ancien timer trouvé pour vu_meter_timer\n");
-          fflush(stdout);
-        }
       }
     }
     
-    // Remove the old timer from the headless event loop (outside the map mutex)
+    // Remove the old timer from the headless event loop
     if (old_timer_id != -1) {
-      if (callback == vu_meter_timer) {
-        printf("[DEBUG]  TIMER_REPEAT: Suppression de l'ancien timer ID=%d\n", old_timer_id);
-        fflush(stdout);
-      }
       headless_remove_timeout(old_timer_id);
     }
     
-    // Add a repeating timeout (more efficient than one-shot that re-registers)
-    printf("[DEBUG]  TIMER_REPEAT: Avant headless_add_repeating_timeout()\n");
-    fflush(stdout);
+    // Add a repeating timeout
     int id = headless_add_repeating_timeout(seconds, (timer_callback_t)callback, userdata);
-    if (callback == vu_meter_timer) {
-      printf("[DEBUG]  TIMER_REPEAT: Nouveau timer répétitif créé avec ID=%d\n", id);
-      fflush(stdout);
-    } else {
-      printf("[DEBUG]  TIMER_REPEAT: Nouveau timer créé avec ID=%d (callback différent)\n", id);
-      fflush(stdout);
-    }
     
     {
       std::lock_guard<std::mutex> lock(g_timer_map_mutex);
       g_headless_timer_map[callback] = id;
     }
-    printf("[DEBUG]  TIMER_REPEAT: Timer ajouté à la map\n");
-    fflush(stdout);
   } else {
     Fl::repeat_timeout(seconds, callback, userdata);
   }

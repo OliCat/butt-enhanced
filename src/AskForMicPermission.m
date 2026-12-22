@@ -13,7 +13,16 @@
 #import "gettext.h"
 
 
+#include "butt.h"
+
 void showAlert() {
+    if (g_headless_mode) {
+        printf("⚠️  ACCÈS MICROPHONE NON AUTORISÉ: butt n'a pas accès au microphone.\n");
+        printf("    Veuillez autoriser votre application de terminal (Terminal, iTerm ou zsh) dans:\n");
+        printf("    Réglages Système -> Confidentialité et sécurité -> Microphone\n");
+        fflush(stdout);
+        return;
+    }
     
     dispatch_async(dispatch_get_main_queue(), ^{
         NSAlert *alert = [[NSAlert alloc] init];

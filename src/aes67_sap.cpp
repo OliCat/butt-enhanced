@@ -45,18 +45,31 @@ int sap_init(sap_state_t* sap_state) {
 }
 
 // Créer un socket multicast pour SAP
-int sap_create_multicast_socket(const char* multicast_ip, int port, int ttl) {
+int sap_create_multicast_socket(const char* multicast_ip, int port, int ttl, const char* outgoing_if) {
     int sock_fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (sock_fd < 0) {
         perror("SAP: Erreur création socket");
         return -1;
     }
     
-    // Configurer TTL
-    if (setsockopt(sock_fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl)) < 0) {
+    // Configurer TTL (1 par défaut pour rester strictement sur le sous-réseau local)
+    int safe_ttl = (ttl > 0 && ttl <= 255) ? ttl : SAP_DEFAULT_TTL;
+    if (setsockopt(sock_fd, IPPROTO_IP, IP_MULTICAST_TTL, &safe_ttl, sizeof(safe_ttl)) < 0) {
         perror("SAP: Erreur configuration TTL");
         close(sock_fd);
         return -1;
+    }
+
+    // Désactiver le loopback multicast SAP inutile
+    int loop = 0;
+    setsockopt(sock_fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
+
+    // Restreindre à l'interface réseau configurée si spécifiée
+    if (outgoing_if && outgoing_if[0] != '\0') {
+        struct in_addr ifaddr;
+        if (inet_pton(AF_INET, outgoing_if, &ifaddr) == 1) {
+            setsockopt(sock_fd, IPPROTO_IP, IP_MULTICAST_IF, &ifaddr, sizeof(ifaddr));
+        }
     }
     
     // Configurer l'adresse de destination
@@ -102,7 +115,8 @@ int sap_send_announcement(sap_state_t* sap_state) {
         sap_state->sock_fd = sap_create_multicast_socket(
             "224.2.127.254", // Adresse multicast SAP standard
             sap_state->config.sap_port,
-            sap_state->config.sap_ttl
+            sap_state->config.sap_ttl,
+            sap_state->config.outgoing_if
         );
         
         if (sap_state->sock_fd < 0) {

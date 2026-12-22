@@ -65,6 +65,7 @@
 #include "url.h"
 #include "atom.h"
 #include "aes67_output.h"
+#include "web_api.h"
 // Suppression de l'include Core Audio
 // #include "core_audio_output.h"
 #ifdef WITH_RADIOCO
@@ -4312,115 +4313,19 @@ static void reply_should_terminate_cb(void*) {
 
 void window_main_close_cb(bool ask)
 {
+    static bool s_closing_in_progress = false;
+    if (s_closing_in_progress) {
+        return;
+    }
+
 #ifdef __APPLE__
-    // Vérification si on est dans un bundle macOS
     extern bool is_running_as_bundle();
     bool is_bundle = is_running_as_bundle();
-    
-    if (is_bundle) {
-        // Désactiver tous les timers FLTK pour éviter des callbacks tardifs
-        extern void vu_meter_timer(void *);
-        extern void display_rotate_timer(void *);
-        extern void cmd_timer(void *);
-        extern void rotate_sponsor_logo_timer(void *);
-        extern void reconnect_timer(void *);
-        extern void is_connected_timer(void *);
-        extern void cfg_win_pos_timer(void *);
-        extern void request_listener_count_timer(void *);
-        extern void stream_signal_timer(void *);
-        extern void record_signal_timer(void *);
-        extern void stream_silence_timer(void *);
-        extern void record_silence_timer(void *);
-        extern void songfile_timer(void *);
-        extern void song_url_timer(void *);
-        extern void app_timer(void *);
-        Fl::remove_timeout(&vu_meter_timer);
-        Fl::remove_timeout(&display_rotate_timer);
-        Fl::remove_timeout(&cmd_timer);
-        Fl::remove_timeout(&rotate_sponsor_logo_timer);
-        Fl::remove_timeout(&reconnect_timer);
-        Fl::remove_timeout(&is_connected_timer);
-        Fl::remove_timeout(&cfg_win_pos_timer);
-        Fl::remove_timeout(&request_listener_count_timer);
-        Fl::remove_timeout(&stream_signal_timer);
-        Fl::remove_timeout(&record_signal_timer);
-        Fl::remove_timeout(&stream_silence_timer);
-        Fl::remove_timeout(&record_silence_timer);
-        Fl::remove_timeout(&songfile_timer);
-        Fl::remove_timeout(&song_url_timer);
-        Fl::remove_timeout(&app_timer);
-        // VU flags
-        extern int g_stop_vu_meter_timer;
-        extern int g_vu_meter_timer_is_active;
-        g_stop_vu_meter_timer = 1;
-        g_vu_meter_timer_is_active = 0;
-        Fl::check();
-        Fl::flush();
-        // Chemin bundle macOS : appliquer la même séquence de fermeture ordonnée que le chemin standard
-        // 1) arrêter activités (record/stream/command server)
-        stop_recording(false);
-        button_disconnect_cb(false);
-        command_stop_server();
-
-        // 2) cleanup StereoTool SDK (avant AES67 car StereoTool peut envoyer vers AES67)
-        printf("BUTT: Début cleanup StereoTool...\n");
-        stereo_tool_cleanup();
-        printf("BUTT: StereoTool nettoyé\n");
-
-        // 3) arrêter AES67 proprement avec gestion d'erreur robuste
-        aes67_output_t* aes67_output = aes67_output_get_global_instance();
-        if (aes67_output && aes67_output->initialized) {
-            printf("BUTT: Début cleanup AES67...\n");
-            aes67_output_cleanup(aes67_output);
-            printf("BUTT: AES67 nettoyé\n");
-        }
-
-        // 4) Forcer l'arrêt de tous les threads restants si nécessaire
-        printf("BUTT: Forcing shutdown of remaining threads...\n");
-
-        // Force stop any remaining threads that might be running
-        // Set flags to stop all background threads
-        try_to_connect = 0;
-        streaming = 0;
-        recording = 0;
-
-        // 5) cleanup audio
-        printf("BUTT: Début cleanup audio...\n");
-        snd_close_streams();
-        snd_close_portaudio();
-        printf("BUTT: Audio nettoyé\n");
-
-        // 5) sauvegarde config / ressources
-        printf("BUTT: Sauvegarde configuration...\n");
-        if (cfg.gui.remember_pos) {
-            cfg.gui.x_pos = fl_g->window_main->x_root();
-            cfg.gui.y_pos = fl_g->window_main->y_root();
-            cfg.gui.window_height = fl_g->window_main->h();
-        }
-        cfg_write_file(NULL);
-        url_cleanup_curl();
-        printf("BUTT: Configuration sauvegardée\n");
-
-        // 6) fermer la fenêtre et terminer proprement
-        if (fl_g && fl_g->window_main) {
-            fl_g->window_main->hide();
-        }
-        
-        printf("BUTT: Nettoyage terminé - sortie immédiate\n");
-        
-        // Répondre explicitement à AppKit avant la sortie
-#ifdef __APPLE__
-        printf("BUTT: Réponse à AppKit applicationShouldTerminate\n");
-        [[NSApplication sharedApplication] replyToApplicationShouldTerminate:YES];
-#endif
-        
-        // Sortie immédiate après nettoyage complet
-        // Les callbacks différés ne fonctionnent pas car la boucle FLTK est bloquée
-        _exit(0);
-    }
+#else
+    bool is_bundle = false;
 #endif
 
-    if (ask && (connected || recording)) {
+    if (!is_bundle && !g_headless_mode && ask && (connected || recording)) {
         int ret;
         if (connected) {
             fl_message_title("Streaming");
@@ -4440,38 +4345,14 @@ void window_main_close_cb(bool ask)
         }
     }
 
-    // 1. Cleanup StereoTool SDK (avant AES67 car StereoTool peut envoyer vers AES67)
-    printf("BUTT: Début cleanup StereoTool (non-bundle)...\n");
-    stereo_tool_cleanup();
-    printf("BUTT: StereoTool nettoyé (non-bundle)\n");
+    s_closing_in_progress = true;
+    printf("BUTT: Début de la procédure d'arrêt propre (headless=%d, bundle=%d)...\n",
+           g_headless_mode ? 1 : 0, is_bundle ? 1 : 0);
 
-    // 2. Arrêter AES67 en premier (avant les autres ressources)
-    aes67_output_t* aes67_output = aes67_output_get_global_instance();
-    if (aes67_output && aes67_output->initialized) {
-        printf("BUTT: Arrêt AES67 (non-bundle)...\n");
-        aes67_output_cleanup(aes67_output);
-        printf("BUTT: AES67 arrêté (non-bundle)\n");
-    }
+    // 1. Arrêter le serveur Web API en premier pour éviter toute nouvelle commande
+    web_api_stop();
 
-    // 3. Forcer l'arrêt de tous les threads restants si nécessaire
-    printf("BUTT: Forcing shutdown of remaining threads (non-bundle)...\n");
-
-    // Force stop any remaining threads that might be running
-    try_to_connect = 0;
-    streaming = 0;
-    recording = 0;
-
-    stop_recording(false);
-    button_disconnect_cb(false);
-
-    command_stop_server();
-    if (cfg.gui.remember_pos) {
-        cfg.gui.x_pos = fl_g->window_main->x_root();
-        cfg.gui.y_pos = fl_g->window_main->y_root();
-        cfg.gui.window_height = fl_g->window_main->h();
-    }
-
-    // Désactiver tous les timers FLTK pour éviter des callbacks tardifs
+    // 2. Désactiver les timers FLTK / VU-mètre
     extern void vu_meter_timer(void *);
     extern void display_rotate_timer(void *);
     extern void cmd_timer(void *);
@@ -4487,47 +4368,87 @@ void window_main_close_cb(bool ask)
     extern void songfile_timer(void *);
     extern void song_url_timer(void *);
     extern void app_timer(void *);
-    Fl::remove_timeout(&vu_meter_timer);
-    Fl::remove_timeout(&display_rotate_timer);
-    Fl::remove_timeout(&cmd_timer);
-    Fl::remove_timeout(&rotate_sponsor_logo_timer);
-    Fl::remove_timeout(&reconnect_timer);
-    Fl::remove_timeout(&is_connected_timer);
-    Fl::remove_timeout(&cfg_win_pos_timer);
-    Fl::remove_timeout(&request_listener_count_timer);
-    Fl::remove_timeout(&stream_signal_timer);
-    Fl::remove_timeout(&record_signal_timer);
-    Fl::remove_timeout(&stream_silence_timer);
-    Fl::remove_timeout(&record_silence_timer);
-    Fl::remove_timeout(&songfile_timer);
-    Fl::remove_timeout(&song_url_timer);
-    Fl::remove_timeout(&app_timer);
     extern int g_stop_vu_meter_timer;
     extern int g_vu_meter_timer_is_active;
     g_stop_vu_meter_timer = 1;
     g_vu_meter_timer_is_active = 0;
-    Fl::check();
-    Fl::flush();
 
-    // 4. Cleanup audio avec timeout
-    printf("BUTT: Début cleanup audio (non-bundle)...\n");
+    if (!g_headless_mode) {
+        Fl::remove_timeout(&vu_meter_timer);
+        Fl::remove_timeout(&display_rotate_timer);
+        Fl::remove_timeout(&cmd_timer);
+        Fl::remove_timeout(&rotate_sponsor_logo_timer);
+        Fl::remove_timeout(&reconnect_timer);
+        Fl::remove_timeout(&is_connected_timer);
+        Fl::remove_timeout(&cfg_win_pos_timer);
+        Fl::remove_timeout(&request_listener_count_timer);
+        Fl::remove_timeout(&stream_signal_timer);
+        Fl::remove_timeout(&record_signal_timer);
+        Fl::remove_timeout(&stream_silence_timer);
+        Fl::remove_timeout(&record_silence_timer);
+        Fl::remove_timeout(&songfile_timer);
+        Fl::remove_timeout(&song_url_timer);
+        Fl::remove_timeout(&app_timer);
+        Fl::check();
+        Fl::flush();
+    }
+
+    // 3. Arrêter les enregistrements (flush sur disque) et déconnecter le flux Icecast/Shoutcast
+    // IMPORTANT: appeler stop_recording et button_disconnect_cb AVANT de forcer recording/streaming à 0
+    stop_recording(false);
+    button_disconnect_cb(false);
+    command_stop_server();
+
+    try_to_connect = 0;
+    streaming = 0;
+    recording = 0;
+
+    // 4. Fermer les flux PortAudio avant de libérer StereoTool et AES67
+    // (garantit que pa_callback ne tourne plus en parallèle)
+    printf("BUTT: Fermeture des flux audio PortAudio...\n");
     snd_close_streams();
     snd_close_portaudio();
+    printf("BUTT: Flux audio fermés\n");
+
+    // 5. Libérer le SDK StereoTool
+    printf("BUTT: Libération StereoTool SDK...\n");
+    stereo_tool_cleanup();
+    printf("BUTT: StereoTool nettoyé\n");
+
+    // 6. Arrêter et nettoyer la sortie AES67
+    aes67_output_t* aes67_output = aes67_output_get_global_instance();
+    if (aes67_output && aes67_output->initialized) {
+        printf("BUTT: Nettoyage sortie AES67...\n");
+        aes67_output_cleanup(aes67_output);
+        printf("BUTT: AES67 nettoyé\n");
+    }
+
+    // 7. Sauvegarder la configuration et nettoyer cURL
+    printf("BUTT: Sauvegarde de la configuration...\n");
+    if (!g_headless_mode && cfg.gui.remember_pos && fl_g && fl_g->window_main) {
+        cfg.gui.x_pos = fl_g->window_main->x_root();
+        cfg.gui.y_pos = fl_g->window_main->y_root();
+        cfg.gui.window_height = fl_g->window_main->h();
+    }
     cfg_write_file(NULL);
     url_cleanup_curl();
-    printf("BUTT: Audio nettoyé (non-bundle)\n");
-    if (fl_g && fl_g->window_main) { fl_g->window_main->hide(); }
-    
-    printf("BUTT: Nettoyage terminé (non-bundle) - sortie immédiate\n");
-    
-    // Répondre explicitement à AppKit avant la sortie
+    printf("BUTT: Configuration sauvegardée\n");
+
+    if (!g_headless_mode && fl_g && fl_g->window_main) {
+        fl_g->window_main->hide();
+    }
+
+    printf("BUTT: Arrêt propre terminé.\n");
+    fflush(stdout);
+
+    if (g_headless_mode) {
+        return;
+    }
+
 #ifdef __APPLE__
-    printf("BUTT: Réponse à AppKit applicationShouldTerminate (non-bundle)\n");
     [[NSApplication sharedApplication] replyToApplicationShouldTerminate:YES];
 #endif
-    
-    // Sortie immédiate après nettoyage complet
-    // Les callbacks différés ne fonctionnent pas car la boucle FLTK est bloquée
+
     _exit(0);
 }
 

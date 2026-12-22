@@ -13,6 +13,7 @@
 // GNU General Public License for more details.
 //
 
+#include <chrono>
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -21,6 +22,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include "../aes67_output.h"
 
 #ifndef WIN32
 #include <sys/wait.h>
@@ -73,6 +75,8 @@ ATOM_NEW_INT(url_song_update_thread_running, 0);
 ATOM_NEW_INT(request_listener_count_thread_running, 0);
 ATOM_NEW_INT(g_listener_count, -1);
 ATOM_NEW_INT(failed_get_listener_tries, 0);
+ATOM_NEW_INT(g_reconnect_count, 0);
+ATOM_NEW_INT(g_is_reconnecting, 0);
 
 int g_vu_meter_timer_is_active = 0;
 int g_stop_vu_meter_timer = 0;
@@ -150,7 +154,11 @@ void cmd_timer(void *) {
     butt_repeat_timeout(0.25, cmd_timer, NULL);
     break;
   case CMD_QUIT:
-    window_main_close_cb(false);
+    if (g_headless_mode) {
+      headless_event_loop_shutdown();
+    } else {
+      window_main_close_cb(false);
+    }
     break;
   case CMD_UPDATE_SONGNAME:
     /* cfg.main.song = (char*)realloc(cfg.main.song, command.param_size+1);
@@ -276,10 +284,6 @@ void has_agent_been_stopped_timer(void *) {
   }
 #endif
 }
-
-// Ajouts pour métriques AES67
-#include "../aes67_output.h"
-#include <chrono>
 
 // Timer périodique pour mise à jour du statut StereoTool (toutes les 500ms)
 void stereo_tool_status_timer(void *) {
@@ -535,12 +539,21 @@ exit:
 
 void reconnect_timer(void *) {
   if (disconnect == 1) {
+    atom_set_int(&g_is_reconnecting, 0);
     return;
   }
+  int cnt = atom_get_int(&g_reconnect_count);
+  atom_set_int(&g_reconnect_count, cnt + 1);
   button_connect_cb();
+  if (connected) {
+    atom_set_int(&g_is_reconnecting, 0);
+  }
 }
 
 void is_connected_timer(void *) {
+  if (connected) {
+    atom_set_int(&g_is_reconnecting, 0);
+  }
   if (!connected) {
     if (cfg.srv[cfg.selected_srv]->type == ICECAST) {
       ic_disconnect();
@@ -566,8 +579,11 @@ void is_connected_timer(void *) {
     }
 
     if (disconnect == 1) {
+      atom_set_int(&g_is_reconnecting, 0);
       return;
     }
+
+    atom_set_int(&g_is_reconnecting, 1);
 
     // Initiate delayed reconnect
     if (cfg.main.reconnect_delay > 1) {

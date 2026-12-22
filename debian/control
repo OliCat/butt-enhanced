@@ -8,8 +8,8 @@ Build-Depends: debhelper-compat (= 13),
                automake,
                libtool,
                pkg-config,
-               libfltk1.3-dev,
-               portaudio19-dev,
+               libfltk1.3-dev | libfltk-dev,
+               portaudio19-dev | libportaudio2-dev,
                libmp3lame-dev,
                libvorbis-dev,
                libogg-dev,
@@ -26,33 +26,21 @@ Standards-Version: 4.6.0
 Homepage: https://github.com/OliCat/butt-enhanced
 
 Package: butt-enhanced
-Architecture: amd64
+Architecture: any
 Depends: ${shlibs:Depends},
-         ${misc:Depends},
-         libfltk1.3,
-         libportaudio2,
-         libmp3lame0,
-         libvorbis0a,
-         libogg0,
-         libflac++11,
-         libopus0,
-         libsamplerate0,
-         libdbus-1-3,
-         libssl3,
-         libcurl4,
-         libportmidi0,
-         libx11-6
-Description: Enhanced version of BUTT with AES67 and StereoTool support
+         ${misc:Depends}
+Recommends: avahi-daemon
+Description: Enhanced version of BUTT with AES67, StereoTool, Web UI and Telemetry
  BUTT (Broadcast Using This Tool) Enhanced is a professional broadcasting
- tool with additional features:
+ studio engine developed for Radio Cause Commune, providing:
  .
-  * AES67 Audio-over-IP output support
-  * StereoTool SDK integration (optional, requires PRO license)
-  * Enhanced audio processing capabilities
- .
- This version is developed for and by the free radio community.
+  * AES67 / RTP Audio-over-IP output (Unicast & Multicast with anti-burst pacing)
+  * StereoTool SDK integration (optional, dynamic loading of libStereoTool64.so)
+  * Headless mode (-H) with graceful shutdown and systemd user service
+  * Embedded React Web Dashboard (port 8080) with 20Hz WebSocket telemetry
+  * Broadcast telemetry: AES67/PTP metrics, Icecast health & visual silence alert
  .
  Note: StereoTool SDK library (libStereoTool64.so) must be provided
- separately and placed in /usr/lib/ or /usr/local/lib/ for the
- StereoTool features to work.
+ separately and placed in /usr/lib/ or /usr/local/lib/ (or pointed to by
+ BUTT_STEREOTOOL_LIB) for the StereoTool features to work.
 

@@ -628,8 +628,13 @@ int cfg_set_values(char *path)
     cfg.aes67.active = cfg_get_int("aes67", "active", 0);  // Default: disabled
     cfg.aes67.ip = cfg_get_str("aes67", "ip", (char*)"239.69.145.58");
     cfg.aes67.port = cfg_get_int("aes67", "port", 5004);
-    cfg.aes67.ttl = cfg_get_int("aes67", "ttl", 32);
-    cfg.aes67.dscp = cfg_get_int("aes67", "dscp", 46);
+    cfg.aes67.ttl = cfg_get_int("aes67", "ttl", 1);
+    cfg.aes67.dscp = cfg_get_int("aes67", "dscp", 0);
+    // Migration automatique des anciennes valeurs par défaut agressives (ttl=32, dscp=46)
+    if (cfg.aes67.ttl == 32 && cfg.aes67.dscp == 46) {
+        cfg.aes67.ttl = 1;
+        cfg.aes67.dscp = 0;
+    }
     cfg.aes67.iface = cfg_get_str("aes67", "iface", (char*)"");
     cfg.aes67.loopback = cfg_get_int("aes67", "loopback", 0);
     cfg.aes67.ptp = cfg_get_int("aes67", "ptp", 0);

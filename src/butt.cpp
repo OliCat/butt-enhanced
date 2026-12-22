@@ -147,28 +147,22 @@ bool is_running_as_bundle() {
 }
 #endif
 
-// Gestionnaire de signal pour fermeture propre
+// Signal handler for forced cleanup (second signal during shutdown)
+void emergency_cleanup(int sig);
+
+// Gestionnaire de signal pour fermeture propre (async-signal-safe)
 void signal_handler(int sig) {
-  printf("BUTT: Signal reçu: %d\n", sig);
+  const char msg[] = "\nBUTT: Signal d'arrêt reçu (SIGINT/SIGTERM), fermeture propre en cours...\n";
+  ssize_t r = write(STDOUT_FILENO, msg, sizeof(msg) - 1);
+  (void)r;
+
   g_shutdown_requested = 1;
+  headless_event_loop_shutdown();
 
-#ifdef __APPLE__
-  // macOS bundle: ne plus forcer la fermeture immédiate ici
-#endif
-
-  // Restaurer les gestionnaires par défaut
-  if (g_original_sigterm_handler)
-    signal(SIGTERM, g_original_sigterm_handler);
-  if (g_original_sigint_handler)
-    signal(SIGINT, g_original_sigint_handler);
-  if (g_original_sigquit_handler)
-    signal(SIGQUIT, g_original_sigquit_handler);
-
-  // Forcer la fermeture propre
-  if (fl_g && fl_g->window_main) {
-    fl_g->window_main->hide();
-    window_main_close_cb(false);
-  }
+  // Si un second signal arrive pendant la fermeture, forcer l'arrêt d'urgence
+  signal(SIGTERM, emergency_cleanup);
+  signal(SIGINT, emergency_cleanup);
+  signal(SIGQUIT, emergency_cleanup);
 }
 
 #endif // ifndef BUILD_CLIENT
@@ -265,12 +259,10 @@ void load_AAC_lib(void) {
 
 int read_cfg(void) {
   char *p;
-  int shift_pressed;
+  int shift_pressed = 0;
 
-  if (Fl::get_key(FL_Shift_L) || Fl::get_key(FL_Shift_R)) {
+  if (!g_headless_mode && (Fl::get_key(FL_Shift_L) || Fl::get_key(FL_Shift_R))) {
     shift_pressed = 1;
-  } else {
-    shift_pressed = 0;
   }
 
   // Prepare configuration loading
@@ -291,7 +283,10 @@ int read_cfg(void) {
 #else // UNIX/MacOS
   if ((cfg_path == NULL) || (shift_pressed == 1)) {
     if ((p = fl_getenv("HOME")) == NULL) {
-      fl_alert(_("No home-directory found"));
+      if (g_headless_mode)
+        fprintf(stderr, "BUTT: Error - No home-directory found\n");
+      else
+        fl_alert(_("No home-directory found"));
       return 1;
     } else {
       cfg_path =
@@ -302,7 +297,7 @@ int read_cfg(void) {
   }
 #endif
 
-  if (shift_pressed) {
+  if (shift_pressed && !g_headless_mode) {
     int rc = fl_choice(
         _("The shift key was held down during startup.\n"
           "Do you want to start butt with a new configuration file?\n"
@@ -329,8 +324,11 @@ int read_cfg(void) {
     printf(_("Could not find config %s\n"), cfg_path);
     fflush(stdout);
     if (cfg_create_default()) {
-      fl_alert(_("Could not create config %s\nbutt is going to close now"),
-               cfg_path);
+      if (g_headless_mode)
+        fprintf(stderr, "BUTT: Error - Could not create config %s\n", cfg_path);
+      else
+        fl_alert(_("Could not create config %s\nbutt is going to close now"),
+                 cfg_path);
       DEBUG_LOG("Could not create default config file");
       return 1;
     }
@@ -341,12 +339,16 @@ int read_cfg(void) {
 
   if (cfg.audio.dev_count == 0) {
     DEBUG_LOG("Could not find input audio devices");
-    fl_alert(_(
-        "Could not find any audio device with input channels.\nbutt requires "
-        "at least one audio device with input channels in order to work.\nThis "
-        "can either be a built-in audio device, an external audio device or a "
-        "virtual audio device.\n\nbutt is going to close now."));
-    return 1;
+    if (g_headless_mode) {
+      fprintf(stderr, "BUTT: Warning - Could not find any input audio device.\n");
+    } else {
+      fl_alert(_(
+          "Could not find any audio device with input channels.\nbutt requires "
+          "at least one audio device with input channels in order to work.\nThis "
+          "can either be a built-in audio device, an external audio device or a "
+          "virtual audio device.\n\nbutt is going to close now."));
+      return 1;
+    }
   }
 
   return 0;
@@ -521,19 +523,6 @@ int main(int argc, char *argv[]) {
   // Install emergency signal handler
   signal(SIGTERM, emergency_cleanup);
   signal(SIGINT, emergency_cleanup);
-
-#ifdef __APPLE__
-  // Installer le delegate AppKit pour gérer applicationShouldTerminate
-  printf("BUTT: Installation du delegate AppKit\n");
-  @try {
-    BUTTAppDelegate *appDelegate = [[BUTTAppDelegate alloc] init];
-    [[NSApplication sharedApplication] setDelegate:appDelegate];
-    printf("BUTT: Delegate AppKit installé avec succès\n");
-  } @catch (NSException *exception) {
-    printf("BUTT: Erreur lors de l'installation du delegate: %s\n",
-           [exception.reason UTF8String]);
-  }
-#endif
 
   char lcd_buf[33];
   char info_buf[256];
@@ -938,7 +927,23 @@ int main(int argc, char *argv[]) {
   DEBUG_LOG("Parsing done");
 
 #ifndef BUILD_CLIENT
-  if (Fl::get_key(FL_Control_L) || Fl::get_key(FL_Control_R)) {
+#ifdef __APPLE__
+  if (!g_headless_mode) {
+    // Installer le delegate AppKit uniquement en mode GUI
+    printf("BUTT: Installation du delegate AppKit\n");
+    @try {
+      BUTTAppDelegate *appDelegate = [[BUTTAppDelegate alloc] init];
+      [[NSApplication sharedApplication] setDelegate:appDelegate];
+      printf("BUTT: Delegate AppKit installé avec succès\n");
+    } @catch (NSException *exception) {
+      printf("BUTT: Erreur lors de l'installation du delegate: %s\n",
+             [exception.reason UTF8String]);
+    }
+  }
+#endif
+
+  if (!g_headless_mode &&
+      (Fl::get_key(FL_Control_L) || Fl::get_key(FL_Control_R))) {
     fl_alert(_("The control key was held down during startup.\n"
                "butt will start without opening an audio device.\n"
                "Please select your preferred audio device in settings->audio"));
@@ -948,7 +953,10 @@ int main(int argc, char *argv[]) {
 
   DEBUG_LOG("Init audio subsystem");
   if (snd_init() != 0) {
-    fl_alert(_("PortAudio init failed\nbutt is going to close now"));
+    if (g_headless_mode)
+      fprintf(stderr, "BUTT: Error - PortAudio init failed\n");
+    else
+      fl_alert(_("PortAudio init failed\nbutt is going to close now"));
     return 1;
   }
 
@@ -982,12 +990,12 @@ int main(int argc, char *argv[]) {
   DEBUG_LOG("Showing GUI");
   if (!g_headless_mode) {
     fl_g->window_main->show();
-  }
-  fl_font(fl_font(), 10);
+    fl_font(fl_font(), 10);
 
-  strcpy(lcd_buf, _("idle"));
-  print_lcd(lcd_buf, strlen(lcd_buf), -2, 1);
-  fl_g->label_current_listeners->hide();
+    strcpy(lcd_buf, _("idle"));
+    print_lcd(lcd_buf, strlen(lcd_buf), -2, 1);
+    fl_g->label_current_listeners->hide();
+  }
 
 #ifdef WIN32
   DEBUG_LOG("Loading icons");
@@ -1044,11 +1052,17 @@ int main(int argc, char *argv[]) {
     strcpy(cfg.audio.dev2_name, _("None"));
 
     if (snd_open_streams() != 0) {
-      fl_alert(_("Could not open audio device.\nPlease select your preferred "
-                 "audio device in settings->audio"));
+      if (g_headless_mode)
+        fprintf(stderr, "BUTT: Warning - Could not open audio device.\n");
+      else
+        fl_alert(_("Could not open audio device.\nPlease select your preferred "
+                   "audio device in settings->audio"));
     } else {
-      fl_alert(_("butt could not open previously used audio device.\nThe "
-                 "system default audio device will be used.\n"));
+      if (g_headless_mode)
+        fprintf(stderr, "BUTT: Info - Previously used audio device unavailable, using system default.\n");
+      else
+        fl_alert(_("butt could not open previously used audio device.\nThe "
+                   "system default audio device will be used.\n"));
     }
   }
   vu_init();
@@ -1090,7 +1104,7 @@ int main(int argc, char *argv[]) {
   }
 
   DEBUG_LOG("Checking for available updates");
-  if (cfg.main.check_for_update) {
+  if (!g_headless_mode && cfg.main.check_for_update) {
     int rc;
     char uri[100];
     char *new_version;
@@ -1202,10 +1216,15 @@ int main(int argc, char *argv[]) {
   fflush(stdout);
 
   DEBUG_LOG("Launching final event handler");
+  // Ré-assurer les gestionnaires de signaux après l'initialisation des SDKs tiers
+  signal(SIGTERM, signal_handler);
+  signal(SIGINT, signal_handler);
+  signal(SIGQUIT, signal_handler);
+
   int ret_gui;
   if (g_headless_mode) {
     printf("BUTT: Running in HEADLESS mode. Control via Web API or Signal.\n");
-    
+
 #ifdef __APPLE__
     // Sur macOS, démarrer une RunLoop pour que PortAudio/CoreAudio fonctionne
     printf("DEBUG:  BUTT: Démarrage de la RunLoop macOS pour PortAudio\n");
@@ -1215,30 +1234,28 @@ int main(int argc, char *argv[]) {
       return 1;
     }
 #endif
-    
+
     printf("DEBUG:  BUTT: Avant headless_event_loop_run()\n");
     fflush(stdout);
 
-    // Request shutdown on SIGINT/SIGTERM is handled via g_shutdown_requested
-    // which headless_event_loop_run will check (or we'll signal it)
-
     ret_gui = headless_event_loop_run();
-    
+
     printf("DEBUG:  BUTT: Après headless_event_loop_run(), ret=%d\n", ret_gui);
     fflush(stdout);
-    
+
+    // Exécuter la procédure de fermeture propre sur le thread principal
+    window_main_close_cb(false);
+
 #ifdef __APPLE__
-    // Arrêter la RunLoop macOS
+    // Arrêter la RunLoop macOS après fermeture de PortAudio
     printf("DEBUG:  BUTT: Arrêt de la RunLoop macOS\n");
     fflush(stdout);
     macos_runloop_stop();
 #endif
   } else {
     ret_gui = GUI_LOOP();
+    window_main_close_cb(false);
   }
-
-  // Cleanup Web API
-  web_api_stop();
 
   return ret_gui;
 

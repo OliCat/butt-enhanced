@@ -546,3 +546,79 @@ body {
 .toggle-btn.active .toggle-thumb {
   transform: translateX(22px);
 }
+
+/* Silence Alert Banner (Étape 2 - Détecteur de silence visuel) */
+.silence-alert-banner {
+  background: linear-gradient(135deg, rgba(220, 38, 38, 0.92), rgba(153, 27, 27, 0.95));
+  border: 2px solid #f87171;
+  border-radius: 14px;
+  padding: 1rem 1.5rem;
+  margin-bottom: 1.5rem;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  box-shadow: 0 0 35px rgba(239, 68, 68, 0.65);
+  animation: silence-banner-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes silence-banner-pulse {
+  0%, 100% {
+    box-shadow: 0 0 25px rgba(239, 68, 68, 0.55);
+    border-color: #f87171;
+  }
+  50% {
+    box-shadow: 0 0 45px rgba(239, 68, 68, 0.95);
+    border-color: #ffffff;
+  }
+}
+
+.silence-alert-title {
+  font-size: 1.05rem;
+  font-weight: 800;
+  color: #ffffff;
+  letter-spacing: 0.03em;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin: 0 0 0.2rem 0;
+}
+
+.silence-alert-subtitle {
+  font-size: 0.8125rem;
+  color: #fee2e2;
+  margin: 0;
+}
+
+/* Telemetry Mini-Grid */
+.telemetry-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 0.65rem;
+  margin-top: 0.25rem;
+}
+
+.telemetry-box {
+  background: #080d19;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 0.55rem 0.7rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.telemetry-label {
+  font-size: 0.6875rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.telemetry-value {
+  font-family: var(--font-mono);
+  font-size: 0.875rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}

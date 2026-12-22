@@ -1,6 +1,7 @@
 #!/usr/bin/make -f
 
 export DH_VERBOSE = 1
+PKGDIR = $(CURDIR)/debian/butt-enhanced
 
 %:
 	dh $@
@@ -10,22 +11,36 @@ override_dh_auto_configure:
 
 override_dh_auto_install:
 	dh_auto_install
-	# Installer les fichiers supplémentaires
-	install -d $(DESTDIR)/usr/share/applications
-	install -m 644 usr/share/applications/*.desktop $(DESTDIR)/usr/share/applications/ || true
-	install -d $(DESTDIR)/usr/share/icons/hicolor
-	cp -r usr/share/icons/* $(DESTDIR)/usr/share/icons/hicolor/ || true
-	install -d $(DESTDIR)/usr/share/pixmaps
-	cp -r usr/share/pixmaps/* $(DESTDIR)/usr/share/pixmaps/ || true
+	# Web UI React embarquée (servie par Mongoose sur /usr/share/butt/web-ui)
+	if [ -d "web-ui/dist" ]; then \
+		install -d $(PKGDIR)/usr/share/butt/web-ui; \
+		cp -r web-ui/dist/. $(PKGDIR)/usr/share/butt/web-ui/; \
+		find $(PKGDIR)/usr/share/butt/web-ui -type d -exec chmod 755 {} +; \
+		find $(PKGDIR)/usr/share/butt/web-ui -type f -exec chmod 644 {} +; \
+	fi
+	# Presets StereoTool (.sts) si présents
+	if ls presets/*.sts >/dev/null 2>&1; then \
+		install -d $(PKGDIR)/usr/share/butt/presets; \
+		install -m 644 presets/*.sts $(PKGDIR)/usr/share/butt/presets/; \
+	fi
+	# Unité systemd (service utilisateur + modèle dans /usr/share/butt/services)
+	if [ -f "services/butt-enhanced.service" ]; then \
+		install -d $(PKGDIR)/usr/lib/systemd/user; \
+		install -m 644 services/butt-enhanced.service $(PKGDIR)/usr/lib/systemd/user/butt-enhanced.service; \
+		install -d $(PKGDIR)/usr/share/butt/services; \
+		install -m 644 services/butt-enhanced.service $(PKGDIR)/usr/share/butt/services/butt-enhanced.service; \
+	fi
+	# Fichiers desktop, icônes et pixmaps
+	install -d $(PKGDIR)/usr/share/applications
+	install -m 644 usr/share/applications/*.desktop $(PKGDIR)/usr/share/applications/ || true
+	install -d $(PKGDIR)/usr/share/icons
+	cp -r usr/share/icons/* $(PKGDIR)/usr/share/icons/ || true
+	install -d $(PKGDIR)/usr/share/pixmaps
+	cp -r usr/share/pixmaps/* $(PKGDIR)/usr/share/pixmaps/ || true
 
 override_dh_auto_clean:
-	# Supprimer d'abord les fichiers de configuration pour éviter les erreurs
-	rm -f config.h config.log config.status Makefile 2>/dev/null || true
+	find src -name '*.o' -delete 2>/dev/null || true
+	rm -rf src/.deps src/FLTK/.deps 2>/dev/null || true
+	rm -f config.h config.log config.status Makefile src/Makefile po/Makefile 2>/dev/null || true
 	rm -rf autom4te.cache 2>/dev/null || true
-	# Si config.status existe, faire un distclean propre
-	@if [ -f config.status ]; then \
-		./config.status --recheck >/dev/null 2>&1 || true; \
-		$(MAKE) distclean >/dev/null 2>&1 || true; \
-	fi
-	# Appeler dh_auto_clean qui va nettoyer le reste
 	dh_auto_clean || true

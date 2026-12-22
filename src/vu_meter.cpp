@@ -41,14 +41,18 @@ void vu_meter(float left, float right, float l_peak, float r_peak) {
   float l_peak_dB;
   float r_peak_dB;
 
-  left_dB = left > 0 ? 20 * log10(left) : -90;
-  right_dB = right > 0 ? 20 * log10(right) : -90;
+  left_dB = left > 0.00003162f ? 20 * log10f(left) : -90.0f;
+  right_dB = right > 0.00003162f ? 20 * log10f(right) : -90.0f;
+  if (left_dB < -90.0f) left_dB = -90.0f;
+  if (right_dB < -90.0f) right_dB = -90.0f;
   
   left_instant_dB = left_dB;
   right_instant_dB = right_dB;
 
-  l_peak_dB = l_peak > 0 ? 20 * log10(l_peak) : -90;
-  r_peak_dB = r_peak > 0 ? 20 * log10(r_peak) : -90;
+  l_peak_dB = l_peak > 0.00003162f ? 20 * log10f(l_peak) : -90.0f;
+  r_peak_dB = r_peak > 0.00003162f ? 20 * log10f(r_peak) : -90.0f;
+  if (l_peak_dB < -90.0f) l_peak_dB = -90.0f;
+  if (r_peak_dB < -90.0f) r_peak_dB = -90.0f;
 
   if (l_peak_dB > left_peak_dB) {
     left_peak_dB = l_peak_dB;

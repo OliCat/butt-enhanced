@@ -62,6 +62,9 @@
 #define TEST_RESAMPLING 0
 
 // [PATCH SYNCHRONISATION] Déclaration de fonction pour VU-meter POST-StereoTool
+static float *vu_stream_buf_post = NULL;
+static float *vu_record_buf_post = NULL;
+static int vu_buf_size = 0;
 void update_vu_buffers_post_stereotool(float *stream_buffer,
                                        float *record_buffer, int frame_size);
 
@@ -241,7 +244,6 @@ int snd_open_streams(void) {
   int ret = 0;
   int flag;
   char info_buf[256];
-  unsigned long frames_to_use; // Déclaré ici pour éviter les problèmes avec goto
 
   PaDeviceIndex pa_dev_id;
   PaStreamParameters pa_params;
@@ -372,20 +374,8 @@ int snd_open_streams(void) {
   }
 
   flag = cfg.audio.disable_dithering == 0 ? paNoFlag : paDitherOff;
-  
-  // Sur macOS / mode headless, utiliser paFramesPerBufferUnspecified pour laisser
-  // PortAudio et CoreAudio s'adapter nativement aux devices virtuels (Loopback, BlackHole)
-#ifdef __APPLE__
-  frames_to_use = paFramesPerBufferUnspecified;
-#else
-  frames_to_use = pa_frames;
-  if (g_headless_mode) {
-    frames_to_use = paFramesPerBufferUnspecified;
-  }
-#endif
-  
   pa_err = Pa_OpenStream(&stream, &pa_params, NULL, cfg.audio.samplerate,
-                         frames_to_use, flag, snd_callback, NULL);
+                         pa_frames, flag, snd_callback, NULL);
   if (pa_err != paNoError) {
     snprintf(info_buf, sizeof(info_buf), _("error opening sound device: %s"),
              Pa_GetErrorText(pa_err));
@@ -938,11 +928,12 @@ void *snd_mixer_thread(void *data) {
 
         if (!should_bypass) {
           stereo_tool_process_samples(&st_stream, stream_buf, pa_frames);
-          // [PATCH SYNCHRONISATION] Mettre à jour buffer VU-meter streaming
-          update_vu_buffers_post_stereotool(stream_buf, NULL, frame_size);
         }
       }
     }
+
+    // [PATCH SYNCHRONISATION] Mettre à jour buffer VU-meter streaming
+    update_vu_buffers_post_stereotool(stream_buf, NULL, frame_size);
 
     // Send processed audio to AES67 output FIRST
     aes67_output_t *aes67_output = aes67_output_get_global_instance();
@@ -1030,11 +1021,12 @@ void *snd_mixer_thread(void *data) {
 
         if (!should_bypass) {
           stereo_tool_process_samples(&st_record, record_buf, pa_frames);
-          // [PATCH SYNCHRONISATION] Mettre à jour buffer VU-meter recording
-          update_vu_buffers_post_stereotool(NULL, record_buf, frame_size);
         }
       }
     }
+
+    // [PATCH SYNCHRONISATION] Mettre à jour buffer VU-meter recording
+    update_vu_buffers_post_stereotool(NULL, record_buf, frame_size);
 
     if (recording) {
       if ((!strcmp(cfg.rec.codec, "opus")) && (cfg.audio.samplerate != 48000)) {
@@ -1506,10 +1498,16 @@ void snd_update_vu(int reset) {
 
   if (reset == 1) {
     if (stream_buf && framepacket_size > 0) {
-      memset(stream_buf, 0, framepacket_size * sizeof(float) * cfg.audio.channel);
+      memset(stream_buf, 0, framepacket_size * sizeof(float));
     }
     if (record_buf && framepacket_size > 0) {
-      memset(record_buf, 0, framepacket_size * sizeof(float) * cfg.audio.channel);
+      memset(record_buf, 0, framepacket_size * sizeof(float));
+    }
+    if (vu_stream_buf_post && vu_buf_size > 0) {
+      memset(vu_stream_buf_post, 0, vu_buf_size);
+    }
+    if (vu_record_buf_post && vu_buf_size > 0) {
+      memset(vu_record_buf_post, 0, vu_buf_size);
     }
 
     vu_init(); // Reset peak indicators
@@ -1529,9 +1527,13 @@ void snd_update_vu(int reset) {
     return;
   }
 
+  // [PATCH SYNCHRONISATION] Utiliser les buffers POST-StereoTool si disponibles
+  float *actual_stream_buf = vu_stream_buf_post ? vu_stream_buf_post : stream_buf;
+  float *actual_record_buf = vu_record_buf_post ? vu_record_buf_post : record_buf;
+
   for (i = 0; i < framepacket_size; i += cfg.audio.channel) {
-    float left_sample = fabs(stream_buf[i]);
-    float right_sample = fabs(stream_buf[i + (cfg.audio.channel - 1)]);
+    float left_sample = fabs(actual_stream_buf[i]);
+    float right_sample = fabs(actual_stream_buf[i + (cfg.audio.channel - 1)]);
 
     if (left_sample > stream_lpeak) {
       stream_lpeak = left_sample;
@@ -1540,11 +1542,11 @@ void snd_update_vu(int reset) {
       stream_rpeak = right_sample;
     }
 
-    if (fabs(record_buf[i]) > rec_lpeak) {
-      rec_lpeak = fabs(record_buf[i]);
+    if (fabs(actual_record_buf[i]) > rec_lpeak) {
+      rec_lpeak = fabs(actual_record_buf[i]);
     }
-    if (fabs(record_buf[i + (cfg.audio.channel - 1)]) > rec_rpeak) {
-      rec_rpeak = fabs(record_buf[i + (cfg.audio.channel - 1)]);
+    if (fabs(actual_record_buf[i + (cfg.audio.channel - 1)]) > rec_rpeak) {
+      rec_rpeak = fabs(actual_record_buf[i + (cfg.audio.channel - 1)]);
     }
   }
 
@@ -1567,6 +1569,12 @@ void snd_update_vu(int reset) {
   stream_ravg = (decay * stream_rpeak) + (1.0f - decay) * stream_ravg;
   rec_lavg = (decay * rec_lpeak) + (1.0f - decay) * rec_lavg;
   rec_ravg = (decay * rec_rpeak) + (1.0f - decay) * rec_ravg;
+
+  // Seuil de silence numérique (-90 dB = 3.16e-5) pour éviter la dérive flottante vers -240 dB
+  if (stream_lavg < 0.00003162f) stream_lavg = 0;
+  if (stream_ravg < 0.00003162f) stream_ravg = 0;
+  if (rec_lavg < 0.00003162f) rec_lavg = 0;
+  if (rec_ravg < 0.00003162f) rec_ravg = 0;
 
   if (call_cnt == 1) {
     if (vu_level_type == SND_STREAM) {
@@ -1599,10 +1607,18 @@ void snd_update_vu(int reset) {
 
 void update_vu_buffers_post_stereotool(float *stream_buffer,
                                        float *record_buffer, int frame_size) {
-  // Maintenu pour compatibilité d'interface (stream_buf / record_buf traités in-place)
-  (void)stream_buffer;
-  (void)record_buffer;
-  (void)frame_size;
+  if (vu_buf_size < frame_size) {
+    vu_stream_buf_post = (float *)realloc(vu_stream_buf_post, frame_size);
+    vu_record_buf_post = (float *)realloc(vu_record_buf_post, frame_size);
+    vu_buf_size = frame_size;
+  }
+
+  if (stream_buffer && vu_stream_buf_post) {
+    memcpy(vu_stream_buf_post, stream_buffer, frame_size);
+  }
+  if (record_buffer && vu_record_buf_post) {
+    memcpy(vu_record_buf_post, record_buffer, frame_size);
+  }
 }
 
 void snd_free_device_list(snd_dev_t **dev_list, int dev_count) {
@@ -1909,6 +1925,15 @@ void snd_close_streams(void) {
     free(srconv_opus_stream.data_out);
     free(srconv_opus_record.data_out);
     free(srconv_dev2.data_out);
+    if (vu_stream_buf_post) {
+      free(vu_stream_buf_post);
+      vu_stream_buf_post = NULL;
+    }
+    if (vu_record_buf_post) {
+      free(vu_record_buf_post);
+      vu_record_buf_post = NULL;
+    }
+    vu_buf_size = 0;
 
     rb_free(&pa_pcm_rb);
     rb_free(&rec_rb);
@@ -1940,13 +1965,14 @@ void snd_init_aes67(void) {
     // du socket)
     aes67_output->config.sample_rate = cfg.audio.samplerate;
     aes67_output->config.channels = cfg.audio.channel;
-    aes67_output->config.bit_depth = 16; // 16-bit pour compatibilité
+    aes67_output->config.bit_depth = 24; // 24-bit (L24) standard AES67 pour OBS
     strncpy(aes67_output->config.destination_ip,
             cfg.aes67.ip ? cfg.aes67.ip : "239.69.145.58",
             sizeof(aes67_output->config.destination_ip) - 1);
     aes67_output->config.destination_port =
         cfg.aes67.port > 0 ? cfg.aes67.port : 5004;
-    aes67_output->config.multicast = true;
+    aes67_output->config.multicast =
+        aes67_is_multicast_ip(aes67_output->config.destination_ip);
     aes67_output->config.ttl = cfg.aes67.ttl;
     aes67_output->config.dscp = cfg.aes67.dscp;
 

@@ -11,13 +11,14 @@ extern "C" {
 
 // Configuration SAP
 #define SAP_DEFAULT_PORT 9875
-#define SAP_DEFAULT_TTL 32
+#define SAP_DEFAULT_TTL 1
 #define SAP_DEFAULT_INTERVAL_MS 5000
 
 typedef struct {
     char origin_address[64];
     char session_name[256];
     char session_info[512];
+    char outgoing_if[16];
     uint16_t sap_port;
     uint8_t sap_ttl;
     uint32_t announcement_interval_ms;
@@ -44,7 +45,7 @@ void sap_cleanup(sap_state_t* sap_state);
 
 // Fonctions utilitaires
 uint32_t sap_calculate_hash(const char* sdp_content);
-int sap_create_multicast_socket(const char* multicast_ip, int port, int ttl);
+int sap_create_multicast_socket(const char* multicast_ip, int port, int ttl, const char* outgoing_if);
 
 #ifdef __cplusplus
 }

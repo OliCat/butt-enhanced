@@ -1360,65 +1360,64 @@ void update_codec_samplerates(void) {
 }
 
 void init_main_gui_and_audio(void) {
-  int sx, sy, sw, sh;
-  int butt_x, butt_y, butt_w, butt_h;
-  int current_screen;
+  if (!g_headless_mode) {
+    int sx, sy, sw, sh;
+    int butt_x, butt_y, butt_w, butt_h;
+    int current_screen;
 
-  butt_w = fl_g->window_main->w();
-  butt_h = fl_g->window_main->h();
+    butt_w = fl_g->window_main->w();
+    butt_h = fl_g->window_main->h();
 
-  Fl::screen_xywh(sx, sy, sw, sh);
-  current_screen = Fl::screen_num(sx, sy);
+    Fl::screen_xywh(sx, sy, sw, sh);
+    current_screen = Fl::screen_num(sx, sy);
 
-  // Make sure butt is opened at screen center on first start
-  if (cfg.gui.x_pos == -1 && cfg.gui.y_pos == -1) {
-    Fl::screen_xywh(sx, sy, sw, sh, current_screen);
-    cfg.gui.x_pos = sx + sw / 2 - butt_w / 2;
-    cfg.gui.y_pos = sy + sh / 2 - butt_h / 2;
-  }
+    // Make sure butt is opened at screen center on first start
+    if (cfg.gui.x_pos == -1 && cfg.gui.y_pos == -1) {
+      Fl::screen_xywh(sx, sy, sw, sh, current_screen);
+      cfg.gui.x_pos = sx + sw / 2 - butt_w / 2;
+      cfg.gui.y_pos = sy + sh / 2 - butt_h / 2;
+    }
 
-  if (cfg.gui.remember_pos) {
-    butt_x = cfg.gui.x_pos;
-    butt_y = cfg.gui.y_pos;
+    if (cfg.gui.remember_pos) {
+      butt_x = cfg.gui.x_pos;
+      butt_y = cfg.gui.y_pos;
 
-    int is_visible = 0;
-    for (int i = 0; i < Fl::screen_count(); i++) {
-      Fl::screen_xywh(sx, sy, sw, sh, i);
-      if ((butt_x >= sx - butt_w + 50) && (butt_x + 50 < (sx + sw)) &&
-          (butt_y >= sy - butt_h + 50) && (butt_y + 50 < (sy + sh))) {
-        is_visible = 1;
+      int is_visible = 0;
+      for (int i = 0; i < Fl::screen_count(); i++) {
+        Fl::screen_xywh(sx, sy, sw, sh, i);
+        if ((butt_x >= sx - butt_w + 50) && (butt_x + 50 < (sx + sw)) &&
+            (butt_y >= sy - butt_h + 50) && (butt_y + 50 < (sy + sh))) {
+          is_visible = 1;
+        }
       }
+
+      // Move butt window to the saved position only if at least 50 pixel of butt
+      // are visible on the screen
+      if (is_visible) {
+        fl_g->window_main->position(cfg.gui.x_pos, cfg.gui.y_pos);
+      }
+
+      if (cfg.gui.window_height > 213) {
+        fl_g->window_main->resize(fl_g->window_main->x(), fl_g->window_main->y(),
+                                  fl_g->window_main->w(), cfg.gui.window_height);
+      }
+    } else { // Open at screen center if cfg.gui.remember_pos == 0
+      Fl::screen_xywh(sx, sy, sw, sh, current_screen);
+      fl_g->window_main->position(sx + sw / 2 - butt_w / 2,
+                                  sy + sh / 2 - butt_h / 2);
     }
 
-    // Move butt window to the saved position only if at least 50 pixel of butt
-    // are visible on the screen
-    if (is_visible) {
-      fl_g->window_main->position(cfg.gui.x_pos, cfg.gui.y_pos);
+    fl_g->slider_gain->value(util_factor_to_db(cfg.main.gain));
+    fl_g->slider_gain->do_callback();
+
+    if (cfg.gui.ontop) {
+      fl_g->window_main->stay_on_top(1);
     }
 
-    if (cfg.gui.window_height > 213) {
-      fl_g->window_main->resize(fl_g->window_main->x(), fl_g->window_main->y(),
-                                fl_g->window_main->w(), cfg.gui.window_height);
+    fl_g->button_info->label(_("Hide log"));
+    if (cfg.gui.hide_log_window) {
+      button_info_cb();
     }
-
-    // if( (butt_x+butt_w > 50) && (butt_x+50 < total_screen_width) &&
-    // (butt_y+butt_h > 50) && (butt_y+50 < total_screen_height) )
-  } else { // Open at screen center if cfg.gui.remember_pos == 0
-    Fl::screen_xywh(sx, sy, sw, sh, current_screen);
-    fl_g->window_main->position(sx + sw / 2 - butt_w / 2,
-                                sy + sh / 2 - butt_h / 2);
-  }
-
-  fl_g->slider_gain->value(util_factor_to_db(cfg.main.gain));
-  fl_g->slider_gain->do_callback();
-
-  if (cfg.gui.ontop) {
-    fl_g->window_main->stay_on_top(1);
-  }
-
-  fl_g->button_info->label(_("Hide log"));
-  if (cfg.gui.hide_log_window) {
-    button_info_cb();
   }
 
   lame_stream.channel = cfg.audio.channel;

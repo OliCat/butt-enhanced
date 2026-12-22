@@ -16,6 +16,8 @@ CXXFLAGS="$CXXFLAGS -O2"
 # CXXFLAGS="$CXXFLAGS -O2 -g -fsanitize=address"
 
 # Checks for programs.
+# Éviter -std=gnu23 sur autoconf 2.73+, incompatible avec -x objective-c++ sur macOS
+ac_cv_prog_cc_c23=no
 AC_PROG_CXX
 AC_PROG_CC
 AC_PROG_OBJC
@@ -129,13 +131,13 @@ case "${host_os}" in
     linux*)
         build_linux=yes
         AC_MSG_NOTICE([Linux detected])
+        LIBS="$LIBS -ldl"
 
 	    AS_IF([test "x$enable_aac" != "xno" -a "x$client_only" != "xyes"], 
 	    [
 	        AC_CHECK_LIB([fdk-aac], [aacEncOpen], 
                 [
                 CPPFLAGS="$CPPFLAGS -DHAVE_LIBFDK_AAC"
-                LIBS="$LIBS -ldl"
                 ],
 			    [AC_MSG_ERROR([**** Could not find libfdk-aac - run ./configure --disable-aac to build without aac support ****])]
             )

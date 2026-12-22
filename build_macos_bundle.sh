@@ -212,20 +212,6 @@ for dylib in "${FRAMEWORKS_DIR}"/*.dylib; do
     fi
 done
 
-# Supprimer les signatures invalidées et re-signer ad-hoc
-echo_info "Re-signature du bundle..."
-# Supprimer les anciennes signatures
-codesign --remove-signature "${MACOS_DIR}/${APP_NAME}" 2>/dev/null || true
-for dylib in "${FRAMEWORKS_DIR}"/*.dylib; do
-    if [ -f "$dylib" ]; then
-        codesign --remove-signature "$dylib" 2>/dev/null || true
-    fi
-done
-
-# Re-signer ad-hoc (signature locale, pas pour distribution)
-codesign -s - --force --deep "${BUNDLE_DIR}" 2>/dev/null || true
-echo_success "Bundle re-signé"
-
 # Copie de l'icône
 echo_info "Copie des ressources..."
 if [ -f "${ICON_FILE}" ]; then
@@ -233,6 +219,41 @@ if [ -f "${ICON_FILE}" ]; then
     echo_success "Icône copiée"
 else
     echo_warning "Icône non trouvée: ${ICON_FILE}"
+fi
+
+# Build et embarquement de la Web UI React (Étape 1.1)
+if [ -d "web-ui" ]; then
+    echo_info "Compilation de la Web UI React (web-ui/)..."
+    if command -v npm >/dev/null 2>&1; then
+        (cd web-ui && npm run build)
+    else
+        echo_warning "npm non trouvé dans le PATH, utilisation de web-ui/dist existant si présent"
+    fi
+    if [ -d "web-ui/dist" ]; then
+        mkdir -p "${RESOURCES_DIR}/web-ui"
+        cp -R web-ui/dist/* "${RESOURCES_DIR}/web-ui/"
+        echo_success "Web UI embarquée dans ${RESOURCES_DIR}/web-ui"
+    else
+        echo_warning "Répertoire web-ui/dist introuvable"
+    fi
+fi
+
+# Embarquement des presets StereoTool (.sts) par défaut s'ils existent
+if [ -d "presets" ]; then
+    mkdir -p "${RESOURCES_DIR}/presets"
+    cp -R presets/*.sts "${RESOURCES_DIR}/presets/" 2>/dev/null || true
+    echo_success "Presets StereoTool copiés dans ${RESOURCES_DIR}/presets"
+fi
+
+# Embarquement des fichiers de service Daemon (launchd macOS & systemd Linux - Étape 2.2)
+if [ -d "services" ]; then
+    mkdir -p "${RESOURCES_DIR}/services"
+    cp -R services/* "${RESOURCES_DIR}/services/" 2>/dev/null || true
+    if [ -f "scripts/install_macos_service.sh" ]; then
+        cp "scripts/install_macos_service.sh" "${RESOURCES_DIR}/services/"
+        chmod +x "${RESOURCES_DIR}/services/install_macos_service.sh"
+    fi
+    echo_success "Fichiers de service launchd/systemd copiés dans ${RESOURCES_DIR}/services"
 fi
 
 # Copie des fichiers de localisation
@@ -341,6 +362,17 @@ EOF
 
 echo_success "Info.plist créé"
 
+# Supprimer les signatures invalidées et re-signer ad-hoc APRÈS copie de toutes les ressources et Info.plist
+echo_info "Re-signature du bundle..."
+codesign --remove-signature "${MACOS_DIR}/${APP_NAME}" 2>/dev/null || true
+for dylib in "${FRAMEWORKS_DIR}"/*.dylib; do
+    if [ -f "$dylib" ]; then
+        codesign --remove-signature "$dylib" 2>/dev/null || true
+    fi
+done
+codesign -s - --force --deep "${BUNDLE_DIR}" 2>/dev/null || true
+echo_success "Bundle re-signé"
+
 # Vérification du bundle
 echo ""
 echo_info "Vérification du bundle..."
@@ -381,7 +413,7 @@ echo "  📦 Taille du bundle: ${BUNDLE_SIZE}"
 # Test de lancement rapide
 echo ""
 echo_info "Test de lancement rapide..."
-if "${MACOS_DIR}/${APP_NAME}" --help > /dev/null 2>&1; then
+if "${MACOS_DIR}/${APP_NAME}" -h > /dev/null 2>&1; then
     echo_success "L'exécutable peut démarrer"
 else
     echo_warning "Le test de lancement a échoué (peut être normal sans display)"

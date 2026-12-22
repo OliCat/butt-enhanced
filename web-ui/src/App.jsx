@@ -53,9 +53,41 @@ function App() {
     const [error, setError] = useState(null)
     const [actionLoading, setActionLoading] = useState(false)
     const [nowTime, setNowTime] = useState(new Date().toLocaleTimeString())
+    const [aes67Ip, setAes67Ip] = useState('')
+    const [aes67Port, setAes67Port] = useState('')
+    const [aes67Dirty, setAes67Dirty] = useState(false)
+    const [sdpCopied, setSdpCopied] = useState(false)
 
     const wsRef = useRef(null)
     const reconnectTimer = useRef(null)
+
+    useEffect(() => {
+        if (!aes67Dirty && status?.aes67) {
+            setAes67Ip(status.aes67.destination_ip || '239.69.145.58')
+            setAes67Port(String(status.aes67.destination_port || 5004))
+        }
+    }, [status?.aes67?.destination_ip, status?.aes67?.destination_port, aes67Dirty])
+
+    const getAuthToken = () => {
+        const params = new URLSearchParams(window.location.search)
+        const urlToken = params.get('token')
+        if (urlToken) {
+            try {
+                localStorage.setItem('butt_auth_token', urlToken)
+            } catch (_) {}
+            return urlToken
+        }
+        try {
+            return localStorage.getItem('butt_auth_token') || ''
+        } catch (_) {
+            return ''
+        }
+    }
+
+    const getAuthHeaders = (extra = {}) => {
+        const token = getAuthToken()
+        return token ? { ...extra, Authorization: `Bearer ${token}` } : extra
+    }
 
     // Clock update
     useEffect(() => {
@@ -65,14 +97,24 @@ function App() {
         return () => clearInterval(interval)
     }, [])
 
-    // WebSocket connection & lifecycle
+    // Initial hydration & WebSocket connection lifecycle
     useEffect(() => {
         let isMounted = true
+
+        // Immediate initial state hydration
+        fetch('/api/status', { headers: getAuthHeaders() })
+            .then((res) => (res.ok ? res.json() : null))
+            .then((data) => {
+                if (isMounted && data) setStatus(data)
+            })
+            .catch(() => {})
 
         const connectWebSocket = () => {
             const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
             const host = window.location.host
-            const wsUrl = `${protocol}//${host}/ws`
+            const token = getAuthToken()
+            const tokenQuery = token ? `?token=${encodeURIComponent(token)}` : ''
+            const wsUrl = `${protocol}//${host}/ws${tokenQuery}`
 
             console.log('Connecting to WebSocket:', wsUrl)
             const ws = new WebSocket(wsUrl)
@@ -124,9 +166,9 @@ function App() {
             const body = new URLSearchParams({ command, ...params })
             const res = await fetch('/api/control', {
                 method: 'POST',
-                headers: {
+                headers: getAuthHeaders({
                     'Content-Type': 'application/x-www-form-urlencoded'
-                },
+                }),
                 body: body.toString()
             })
             const data = await res.json()
@@ -195,22 +237,49 @@ function App() {
                 </div>
             </header>
 
+            {/* Détecteur de Silence Visuel — Bandeau d'Alerte Rouge (Étape 2) */}
+            {status?.silence?.alarm && (
+                <div className="silence-alert-banner" role="alert">
+                    <div>
+                        <h3 className="silence-alert-title">
+                            <AlertCircle size={22} color="#ffffff" />
+                            ALERTE BLANC ANTENNE — SILENCE DÉTECTÉ DEPUIS {(status?.silence?.duration_seconds ?? 0).toFixed(1)}s
+                        </h3>
+                        <p className="silence-alert-subtitle">
+                            Le signal audio d'entrée est sous le seuil configuré ({status?.silence?.threshold_db ?? -50} dB) au-delà du délai d'alerte ({status?.silence?.alert_delay_seconds ?? 10}s). Vérifiez la console AEQ Capitol IP.
+                        </p>
+                    </div>
+                    <div className="badge badge-live" style={{ background: '#ffffff', color: '#dc2626', fontSize: '0.85rem', padding: '0.45rem 0.9rem' }}>
+                        SILENCE {(status?.silence?.duration_seconds ?? 0).toFixed(0)}s
+                    </div>
+                </div>
+            )}
+
             {/* Master Transport & Timers Ribbon */}
             <div className="ribbon-container">
                 {/* On-Air Streaming Ribbon */}
                 <div className={`ribbon-card ${isStreaming ? 'live-active' : ''}`}>
                     <div className="ribbon-info">
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-                            <div className={`badge ${isStreaming ? 'badge-live' : 'badge-idle'}`}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
+                            <div className={`badge ${isStreaming ? 'badge-live' : status?.stream_health?.reconnecting ? 'badge-recording' : 'badge-idle'}`}>
                                 <Radio size={14} />
-                                {isStreaming ? 'EN DIRECT (ON AIR)' : 'VEILLE STREAM'}
+                                {isStreaming
+                                    ? 'EN DIRECT (ON AIR)'
+                                    : status?.stream_health?.reconnecting
+                                    ? 'RECONNEXION AUTO...'
+                                    : 'VEILLE STREAM'}
                             </div>
                             <span style={{ fontSize: '0.8125rem', color: '#94a3b8' }}>
                                 Serveur: <strong style={{ color: '#f8fafc' }}>{status?.server?.name || 'Aucun'}</strong>
                             </span>
+                            {status?.stream_health?.reconnect_count > 0 && (
+                                <span className="badge badge-recording" style={{ fontSize: '0.68rem' }}>
+                                    <RefreshCw size={11} /> {status.stream_health.reconnect_count} reconn.
+                                </span>
+                            )}
                         </div>
                         <div className="timer-large">{formatTime(status?.stream_seconds)}</div>
-                        <div className="meta-row">
+                        <div className="meta-row" style={{ flexWrap: 'wrap' }}>
                             <span className="meta-item">
                                 <Users size={14} color="#3b82f6" />
                                 <strong>{status?.listeners ?? 0}</strong> auditeurs
@@ -219,8 +288,8 @@ function App() {
                                 <Activity size={14} color="#10b981" />
                                 {formatBytes(status?.kbytes_sent)} émis
                             </span>
-                            <span className="meta-item" style={{ opacity: 0.8 }}>
-                                {status?.audio?.codec || 'MP3'} {status?.audio?.bitrate || 192}k @ {(status?.audio?.samplerate || 48000) / 1000}kHz
+                            <span className="meta-item" style={{ color: isStreaming ? '#34d399' : '#94a3b8' }}>
+                                Débit: <strong>{isStreaming ? `${(status?.stream_health?.effective_kbps || status?.audio?.bitrate || 0).toFixed(0)} kbps` : '0 kbps'}</strong> / {status?.audio?.bitrate || 192}k ({status?.audio?.codec || 'MP3'})
                             </span>
                         </div>
                     </div>
@@ -388,6 +457,74 @@ function App() {
                             <span>-3</span>
                             <span>0 dB</span>
                         </div>
+
+                        {/* Détecteur de Silence Visuel (Configuration & Statut temps réel) */}
+                        <div className="info-box" style={{ marginTop: '0.4rem' }}>
+                            <div className="info-row">
+                                <span className="info-row-label">Surveillance Blanc Antenne :</span>
+                                <span
+                                    className={`badge ${
+                                        status?.silence?.alarm
+                                            ? 'badge-live'
+                                            : status?.silence?.detected
+                                            ? 'badge-recording'
+                                            : 'badge-success'
+                                    }`}
+                                >
+                                    {status?.silence?.alarm
+                                        ? `ALERTE SILENCE (${(status?.silence?.duration_seconds ?? 0).toFixed(1)}s)`
+                                        : status?.silence?.detected
+                                        ? `PRÉ-ALERTE (${(status?.silence?.duration_seconds ?? 0).toFixed(1)}s / ${status?.silence?.alert_delay_seconds ?? 10}s)`
+                                        : 'SIGNAL AUDIO OK'}
+                                </span>
+                            </div>
+                            <div style={{ display: 'flex', gap: '0.6rem', marginTop: '0.35rem', alignItems: 'center' }}>
+                                <div style={{ flex: 1 }}>
+                                    <label className="form-label" style={{ fontSize: '0.72rem', marginBottom: '0.2rem' }}>
+                                        Seuil de silence :
+                                    </label>
+                                    <select
+                                        className="select-input"
+                                        style={{ padding: '0.4rem 0.6rem', fontSize: '0.8rem' }}
+                                        value={Math.round(Math.abs(status?.silence?.threshold_db ?? -50))}
+                                        onChange={(e) => {
+                                            sendCommand('set_silence_config', {
+                                                threshold_db: e.target.value,
+                                                alert_delay_seconds: status?.silence?.alert_delay_seconds ?? 10
+                                            })
+                                        }}
+                                    >
+                                        <option value={35}>-35 dB (Sensible)</option>
+                                        <option value={45}>-45 dB (Standard)</option>
+                                        <option value={50}>-50 dB (Studio Régie)</option>
+                                        <option value={60}>-60 dB (Bruit de fond)</option>
+                                        <option value={70}>-70 dB (Silence numérique)</option>
+                                    </select>
+                                </div>
+                                <div style={{ flex: 1 }}>
+                                    <label className="form-label" style={{ fontSize: '0.72rem', marginBottom: '0.2rem' }}>
+                                        Délai alerte bandeau rouge :
+                                    </label>
+                                    <select
+                                        className="select-input"
+                                        style={{ padding: '0.4rem 0.6rem', fontSize: '0.8rem' }}
+                                        value={Math.round(status?.silence?.alert_delay_seconds ?? 10)}
+                                        onChange={(e) => {
+                                            sendCommand('set_silence_config', {
+                                                threshold_db: Math.abs(status?.silence?.threshold_db ?? -50),
+                                                alert_delay_seconds: e.target.value
+                                            })
+                                        }}
+                                    >
+                                        <option value={3}>3 secondes</option>
+                                        <option value={5}>5 secondes</option>
+                                        <option value={10}>10 secondes</option>
+                                        <option value={15}>15 secondes</option>
+                                        <option value={30}>30 secondes</option>
+                                    </select>
+                                </div>
+                            </div>
+                        </div>
                     </div>
                 </section>
 
@@ -445,6 +582,27 @@ function App() {
                                 <span className="info-row-value">
                                     {status?.server?.type} • {status?.audio?.codec || 'MP3'}
                                 </span>
+                            </div>
+                            <div className="info-row">
+                                <span className="info-row-label">Débit effectif / Cible :</span>
+                                <span className="info-row-value" style={{ color: isStreaming ? '#34d399' : '#94a3b8' }}>
+                                    {isStreaming ? `${(status?.stream_health?.effective_kbps || 0).toFixed(1)} kbps` : '0.0 kbps'} / {status?.stream_health?.target_kbps || status?.audio?.bitrate || 192} kbps
+                                </span>
+                            </div>
+                            <div className="info-row">
+                                <span className="info-row-label">Reconnexion automatique :</span>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                                    <span className="info-row-value" style={{ fontSize: '0.75rem', color: '#94a3b8' }}>
+                                        {status?.stream_health?.reconnect_count ?? 0} reconn. (délai {status?.stream_health?.reconnect_delay_sec ?? 1}s)
+                                    </span>
+                                    <button
+                                        className={`toggle-btn ${status?.stream_health?.auto_reconnect ? 'active' : ''}`}
+                                        style={{ transform: 'scale(0.85)' }}
+                                        onClick={() => sendCommand('toggle_auto_reconnect')}
+                                    >
+                                        <div className="toggle-thumb" />
+                                    </button>
+                                </div>
                             </div>
                         </div>
                     </div>
@@ -546,21 +704,26 @@ function App() {
                     </div>
                 </section>
 
-                {/* 4. AES67 Multicast Output (OBS Studio Link) */}
+                {/* 4. AES67 Unicast / Multicast Output (OBS Studio Link) */}
                 <section className="card">
                     <div className="card-header">
                         <h2 className="card-title">
                             <Share2 size={20} color="#10b981" />
                             Passerelle Sortie AES67 (OBS Link)
                         </h2>
-                        <div className={`badge ${status?.aes67?.active ? 'badge-success' : 'badge-idle'}`}>
-                            {status?.aes67?.active ? 'MULTICAST ACTIF' : 'DESACTIVE'}
+                        <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                            <span className={`badge ${status?.aes67?.multicast ? 'badge-blue' : 'badge-success'}`}>
+                                {status?.aes67?.multicast ? 'MODE MULTICAST' : 'MODE UNICAST (SÛR)'}
+                            </span>
+                            <div className={`badge ${status?.aes67?.active ? 'badge-success' : 'badge-idle'}`}>
+                                {status?.aes67?.active ? 'ACTIF' : 'DÉSACTIVÉ'}
+                            </div>
                         </div>
                     </div>
 
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
                         <div className="switch-group">
-                            <span className="switch-label">Émission continue du flux AES67 vers OBS</span>
+                            <span className="switch-label">Émission continue du flux RTP/AES67 vers OBS</span>
                             <button
                                 className={`toggle-btn ${status?.aes67?.active ? 'active' : ''}`}
                                 onClick={() => sendCommand('toggle_aes67')}
@@ -569,30 +732,127 @@ function App() {
                             </button>
                         </div>
 
+                        {/* Configuration IP Cible (Unicast OBS ou Multicast) + Port */}
+                        <div>
+                            <label className="form-label">
+                                Adresse IPv4 Cible (IP locale PC OBS pour Unicast, ou 239.x.x.x) & Port :
+                            </label>
+                            <div style={{ display: 'flex', gap: '0.5rem' }}>
+                                <input
+                                    type="text"
+                                    className="select-input"
+                                    style={{ flex: 2 }}
+                                    placeholder="ex: 192.168.1.50 (Unicast OBS)"
+                                    value={aes67Ip}
+                                    onChange={(e) => {
+                                        setAes67Ip(e.target.value)
+                                        setAes67Dirty(true)
+                                    }}
+                                />
+                                <input
+                                    type="number"
+                                    className="select-input"
+                                    style={{ width: '95px' }}
+                                    placeholder="5004"
+                                    value={aes67Port}
+                                    onChange={(e) => {
+                                        setAes67Port(e.target.value)
+                                        setAes67Dirty(true)
+                                    }}
+                                />
+                                <button
+                                    className="btn btn-primary"
+                                    style={{ padding: '0 0.9rem' }}
+                                    disabled={actionLoading}
+                                    onClick={async () => {
+                                        await sendCommand('set_aes67_config', {
+                                            ip: aes67Ip.trim(),
+                                            port: parseInt(aes67Port, 10) || 5004
+                                        })
+                                        setAes67Dirty(false)
+                                    }}
+                                >
+                                    Appliquer
+                                </button>
+                            </div>
+                        </div>
+
+                        {/* Métriques Réseau AES67 Temps Réel (Étape 2) */}
+                        <div className="telemetry-grid">
+                            <div className="telemetry-box">
+                                <span className="telemetry-label">Cadence RTP</span>
+                                <span className="telemetry-value" style={{ color: status?.aes67?.active ? '#34d399' : '#94a3b8' }}>
+                                    {status?.aes67?.active ? `${Math.round(status?.aes67?.pps || 0)} pkt/s` : '0 pkt/s'}
+                                </span>
+                            </div>
+                            <div className="telemetry-box">
+                                <span className="telemetry-label">Débit Réseau</span>
+                                <span className="telemetry-value">
+                                    {status?.aes67?.active ? `${((status?.aes67?.bitrate_kbps || 0) / 1000).toFixed(2)} Mbps` : '0.00 Mbps'}
+                                </span>
+                            </div>
+                            <div className="telemetry-box">
+                                <span className="telemetry-label">Gigue / Perte</span>
+                                <span className="telemetry-value" style={{ color: (status?.aes67?.send_errors || 0) > 0 ? '#f87171' : '#e2e8f0' }}>
+                                    {(status?.aes67?.jitter_us || 0).toFixed(0)} µs • {status?.aes67?.send_errors || 0} err
+                                </span>
+                            </div>
+                        </div>
+
                         <div className="info-box">
                             <div className="info-row">
-                                <span className="info-row-label">Destination Multicast :</span>
+                                <span className="info-row-label">Destination active :</span>
                                 <span className="info-row-value">
-                                    {status?.aes67?.destination_ip}:{status?.aes67?.destination_port}
+                                    {status?.aes67?.destination_ip}:{status?.aes67?.destination_port} ({status?.aes67?.multicast ? `Multicast TTL=${status?.aes67?.ttl ?? 1}` : 'Unicast Direct'})
                                 </span>
                             </div>
                             <div className="info-row">
                                 <span className="info-row-label">Format Audio :</span>
                                 <span className="info-row-value">
-                                    L24 PCM 48.0 kHz Stéréo (1 ms isochrone)
+                                    L{status?.aes67?.bit_depth || 24} PCM {((status?.aes67?.sample_rate || 48000) / 1000).toFixed(1)} kHz Stéréo (1 ms anti-burst)
                                 </span>
                             </div>
                             <div className="info-row">
                                 <span className="info-row-label">Paquets émis en direct :</span>
                                 <span className="info-row-value">
                                     {status?.aes67?.packets_sent?.toLocaleString() || 0} pkts
+                                    {status?.aes67?.last_interval_us > 0 && ` (~${(status.aes67.last_interval_us / 1000).toFixed(2)} ms/pkt)`}
                                 </span>
                             </div>
                             <div className="info-row">
-                                <span className="info-row-label">Synchronisation horloge :</span>
-                                <span className="info-row-value">
-                                    PTP {status?.aes67?.ptp_enabled ? 'ON' : 'OFF'} • SAP {status?.aes67?.sap_enabled ? 'ON' : 'OFF'}
-                                </span>
+                                <span className="info-row-label">Horloge PTP (IEEE 1588) :</span>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                                    <span className="info-row-value" style={{ fontSize: '0.75rem', color: status?.aes67?.ptp_synchronized ? '#34d399' : '#94a3b8' }}>
+                                        {status?.aes67?.ptp_enabled
+                                            ? status?.aes67?.ptp_synchronized
+                                                ? `SYNC (Offset: ${status?.aes67?.ptp_offset_ns ?? 0} ns)`
+                                                : 'ATTENTE MASTER...'
+                                            : 'Horloge Monotone Locale'}
+                                    </span>
+                                    <button
+                                        className={`toggle-btn ${status?.aes67?.ptp_enabled ? 'active' : ''}`}
+                                        style={{ transform: 'scale(0.85)' }}
+                                        onClick={() => sendCommand('toggle_aes67_ptp')}
+                                    >
+                                        <div className="toggle-thumb" />
+                                    </button>
+                                </div>
+                            </div>
+                            <div className="info-row" style={{ alignItems: 'center' }}>
+                                <span className="info-row-label">Description Session (OBS / VLC) :</span>
+                                <button
+                                    className="btn"
+                                    style={{ padding: '0.25rem 0.65rem', fontSize: '0.75rem', background: '#1e293b', color: '#e2e8f0' }}
+                                    onClick={() => {
+                                        if (status?.aes67?.sdp) {
+                                            navigator.clipboard.writeText(status.aes67.sdp)
+                                            setSdpCopied(true)
+                                            setTimeout(() => setSdpCopied(false), 2000)
+                                        }
+                                    }}
+                                >
+                                    {sdpCopied ? '✓ SDP Copié !' : 'Copier SDP'}
+                                </button>
                             </div>
                         </div>
                     </div>

@@ -28,21 +28,33 @@ typedef struct {
     uint32_t ssrc;
 } __attribute__((packed)) rtp_header_t;
 
-// Configuration par défaut
+// Configuration par défaut (sécurisée pour les routeurs/box : TTL=1 local, DSCP=0 Best Effort)
 static const aes67_config_t default_config = {
-    .destination_ip = "239.69.145.58",  // Compatible avec ton environnement (239.69.x.x)
+    .destination_ip = "239.69.145.58",
     .destination_port = 5004,
     .sample_rate = 48000,
     .channels = 2,
-    .bit_depth = 24,  // 🔧 RETOUR: 24-bit (L24) pour compatibilité AES67 standard
+    .bit_depth = 24,  // 24-bit (L24) standard AES67 (attendu par le serveur Linux OBS)
     .multicast = true,
     .active = false,
-    .ttl = 32,
-    .dscp = 46,
+    .ttl = 1,         // TTL=1 strictement limité au LAN L2 (évite l'inspection L3 par la box fibre)
+    .dscp = 0,        // DSCP=0 par défaut (évite d'affamer les files VoIP/ARP/NAT de la box)
     .outgoing_if = "",
-    .multicast_loopback = true,  // ✅ ACTIVÉ pour permettre tests locaux
-    .packet_duration_ms = 1.0f  // 1ms par défaut pour compatibilité
+    .multicast_loopback = false,
+    .packet_duration_ms = 1.0f  // 1ms par défaut pour compatibilité AES67
 };
+
+bool aes67_is_multicast_ip(const char* ip) {
+    if (!ip || ip[0] == '\0') {
+        return false;
+    }
+    struct in_addr addr;
+    if (inet_pton(AF_INET, ip, &addr) != 1) {
+        return false;
+    }
+    uint32_t host_ip = ntohl(addr.s_addr);
+    return (host_ip >= 0xE0000000U && host_ip <= 0xEFFFFFFFU);
+}
 
 // Instance globale AES67
 static aes67_output_t global_aes67_output = {0};
@@ -69,25 +81,44 @@ int aes67_output_init(aes67_output_t* output) {
         return -1;
     }
 
-    // Sauvegarder les paramètres configurés AVANT de réinitialiser
-    char saved_outgoing_if[16];
-    bool saved_multicast_loopback = output->config.multicast_loopback;
-    int saved_ttl = output->config.ttl;
-    int saved_dscp = output->config.dscp;
-    strncpy(saved_outgoing_if, output->config.outgoing_if, sizeof(saved_outgoing_if) - 1);
-    saved_outgoing_if[sizeof(saved_outgoing_if) - 1] = '\0';
+    // Sauvegarder TOUS les paramètres pré-configurés avant d'appliquer les valeurs par défaut
+    aes67_config_t saved_cfg = output->config;
 
     // Initialiser la configuration avec les valeurs par défaut
     output->config = default_config;
     
-    // Restaurer les paramètres sauvegardés
-    strncpy(output->config.outgoing_if, saved_outgoing_if, sizeof(output->config.outgoing_if) - 1);
+    // Restaurer les paramètres pré-configurés s'ils sont valides
+    if (saved_cfg.destination_ip[0] != '\0') {
+        strncpy(output->config.destination_ip, saved_cfg.destination_ip, sizeof(output->config.destination_ip) - 1);
+        output->config.destination_ip[sizeof(output->config.destination_ip) - 1] = '\0';
+    }
+    if (saved_cfg.destination_port > 0 && saved_cfg.destination_port <= 65535) {
+        output->config.destination_port = saved_cfg.destination_port;
+    }
+    if (saved_cfg.sample_rate > 0) {
+        output->config.sample_rate = saved_cfg.sample_rate;
+    }
+    if (saved_cfg.channels > 0) {
+        output->config.channels = saved_cfg.channels;
+    }
+    if (saved_cfg.bit_depth == 16 || saved_cfg.bit_depth == 24) {
+        output->config.bit_depth = saved_cfg.bit_depth;
+    }
+    if (saved_cfg.packet_duration_ms >= 0.125f && saved_cfg.packet_duration_ms <= 4.0f) {
+        output->config.packet_duration_ms = saved_cfg.packet_duration_ms;
+    }
+    strncpy(output->config.outgoing_if, saved_cfg.outgoing_if, sizeof(output->config.outgoing_if) - 1);
     output->config.outgoing_if[sizeof(output->config.outgoing_if) - 1] = '\0';
-    output->config.multicast_loopback = saved_multicast_loopback;
-    output->config.ttl = saved_ttl;
-    output->config.dscp = saved_dscp;
+    output->config.multicast_loopback = saved_cfg.multicast_loopback;
+    output->config.ttl = (saved_cfg.ttl >= 1 && saved_cfg.ttl <= 255) ? saved_cfg.ttl : default_config.ttl;
+    output->config.dscp = (saved_cfg.dscp >= 0 && saved_cfg.dscp <= 63) ? saved_cfg.dscp : default_config.dscp;
+    output->config.multicast = aes67_is_multicast_ip(output->config.destination_ip);
     
-    printf("[DEBUG]  DEBUG INIT: Restauré outgoing_if='%s', loopback=%d\n", 
+    printf("[DEBUG]  AES67 INIT: dest=%s:%d (%s), sr=%d, bits=%d, ttl=%d, dscp=%d, if='%s', loop=%d\n", 
+           output->config.destination_ip, output->config.destination_port,
+           output->config.multicast ? "MULTICAST" : "UNICAST",
+           output->config.sample_rate, output->config.bit_depth,
+           output->config.ttl, output->config.dscp,
            output->config.outgoing_if, output->config.multicast_loopback);
     
     output->instance = NULL;
@@ -136,6 +167,10 @@ int aes67_output_init(aes67_output_t* output) {
         sdp_cleanup(&output->sdp_state);
         return -1;
     }
+    strncpy(output->sap_state.config.outgoing_if, output->config.outgoing_if,
+            sizeof(output->sap_state.config.outgoing_if) - 1);
+    output->sap_state.config.outgoing_if[sizeof(output->sap_state.config.outgoing_if) - 1] = '\0';
+    output->sap_state.config.sap_ttl = (uint8_t)output->config.ttl;
 
     // Créer un socket UDP
     aes67_socket = socket(AF_INET, SOCK_DGRAM, 0);
@@ -283,7 +318,7 @@ int aes67_output_send(aes67_output_t* output, const void* audio_data, size_t dat
     return 0;
 }
 
-// Thread d'envoi AES67 (émission RTP isochrone continue)
+// Thread d'envoi AES67 (émission RTP isochrone continue avec limiteur anti-rafale)
 static void* aes67_sender_thread(void* arg) {
     aes67_output_t* output = (aes67_output_t*)arg;
     size_t float_block_bytes = output->samples_per_packet * output->config.channels * sizeof(float);
@@ -295,18 +330,63 @@ static void* aes67_sender_thread(void* arg) {
     dest_addr.sin_port = htons(output->config.destination_port);
     dest_addr.sin_addr.s_addr = inet_addr(output->config.destination_ip);
 
+    char current_ip[16] = {0};
+    int current_port = output->config.destination_port;
+    strncpy(current_ip, output->config.destination_ip, sizeof(current_ip) - 1);
+
     // Durée nominale du paquet en nanosecondes (ex: 1.0ms = 1_000_000 ns)
     float duration_ms = (output->config.packet_duration_ms > 0.0f) ? output->config.packet_duration_ms : 1.0f;
     uint64_t packet_duration_ns = (uint64_t)(duration_ms * 1000000.0f);
     if (packet_duration_ns == 0) packet_duration_ns = 1000000ULL;
 
+    // Espacement minimal incompressible entre deux paquets (50% de la période nominale, ex: 500 µs)
+    // Empêche toute rafale (micro-burst) à vitesse filaire susceptible de bloquer une box ou un switch.
+    uint64_t min_inter_packet_ns = packet_duration_ns / 2;
+    if (min_inter_packet_ns < 250000ULL) min_inter_packet_ns = 250000ULL;
+
     uint64_t target_time_ns = audio_get_monotonic_time_ns();
+    uint64_t last_send_ns = 0;
+    uint64_t rate_window_start_ns = target_time_ns;
+    unsigned long long rate_window_pkts = 0;
+    unsigned long long rate_window_bytes = 0;
+    double nominal_interval_us = (double)packet_duration_ns / 1000.0;
 
     while (output->sender_running) {
         if (!output->config.active) {
+            output->current_pps = 0.0;
+            output->current_kbps = 0.0;
             usleep(10000); // 10ms d'attente quand inactif
             target_time_ns = audio_get_monotonic_time_ns(); // Reset target_time à la reprise
+            rate_window_start_ns = target_time_ns;
+            rate_window_pkts = 0;
+            rate_window_bytes = 0;
+            last_send_ns = 0;
             continue;
+        }
+
+        // Prise en compte dynamique d'un changement d'adresse IP ou de port (Unicast <-> Multicast)
+        if (output->config.destination_port != current_port ||
+            strncmp(output->config.destination_ip, current_ip, sizeof(current_ip) - 1) != 0) {
+            strncpy(current_ip, output->config.destination_ip, sizeof(current_ip) - 1);
+            current_ip[sizeof(current_ip) - 1] = '\0';
+            current_port = output->config.destination_port;
+            dest_addr.sin_port = htons(current_port);
+            dest_addr.sin_addr.s_addr = inet_addr(current_ip);
+            printf("[CONFIG]  AES67 SENDER: Cible RTP mise à jour dynamiquement -> %s:%d (%s)\n",
+                   current_ip, current_port,
+                   aes67_is_multicast_ip(current_ip) ? "MULTICAST" : "UNICAST");
+        }
+
+        // Garantie anti-rafale : imposer un intervalle minimum depuis le dernier sendto()
+        if (last_send_ns > 0) {
+            uint64_t pre_now_ns = audio_get_monotonic_time_ns();
+            if (pre_now_ns < last_send_ns + min_inter_packet_ns) {
+                uint64_t guard_ns = (last_send_ns + min_inter_packet_ns) - pre_now_ns;
+                struct timespec gts;
+                gts.tv_sec = (time_t)(guard_ns / 1000000000ULL);
+                gts.tv_nsec = (long)(guard_ns % 1000000000ULL);
+                nanosleep(&gts, NULL);
+            }
         }
 
         ringbuf_t* rb = (ringbuf_t*)output->input_rb_handle;
@@ -319,9 +399,13 @@ static void* aes67_sender_thread(void* arg) {
             // Données partielles : lecture puis complétion par du silence
             rb_read_len(rb, (char*)output->float_packet_buffer, (unsigned int)filled);
             memset((char*)output->float_packet_buffer + filled, 0, float_block_bytes - (size_t)filled);
+            output->rb_underruns++;
         } else {
             // Silence complet (absence de données ou blanc antenne) : émission de zéros
             memset(output->float_packet_buffer, 0, float_block_bytes);
+            if (output->packets_sent > 100) {
+                output->rb_underruns++;
+            }
         }
 
         // Mise à jour du mini-PLL si activé
@@ -360,17 +444,41 @@ static void* aes67_sender_thread(void* arg) {
         ssize_t sent = sendto(aes67_socket, output->packet_buffer, packet_size, 0,
                               (struct sockaddr*)&dest_addr, sizeof(dest_addr));
 
+        uint64_t now_ns = audio_get_monotonic_time_ns();
         if (sent >= 0) {
             output->packets_sent++;
             output->bytes_sent += (unsigned long long)sent;
+            rate_window_pkts++;
+            rate_window_bytes += (unsigned long long)sent;
+            if (last_send_ns > 0) {
+                double interval_us = (double)(now_ns - last_send_ns) / 1000.0;
+                output->last_interval_us = interval_us;
+                double diff_us = fabs(interval_us - nominal_interval_us);
+                output->jitter_us += (diff_us - output->jitter_us) / 16.0;
+            }
+        } else {
+            output->send_errors++;
+            output->last_errno = errno;
         }
+
+        // Calcul du débit effectif (pps & kbps) sur fenêtre glissante de 500 ms
+        if (now_ns > rate_window_start_ns + 500000000ULL) {
+            double dt_s = (double)(now_ns - rate_window_start_ns) / 1000000000.0;
+            if (dt_s > 0.0) {
+                output->current_pps = (double)rate_window_pkts / dt_s;
+                output->current_kbps = ((double)rate_window_bytes * 8.0) / 1000.0 / dt_s;
+            }
+            rate_window_start_ns = now_ns;
+            rate_window_pkts = 0;
+            rate_window_bytes = 0;
+        }
+        last_send_ns = now_ns;
 
         // Le timestamp RTP progresse de manière continue et linéaire
         aes67_timestamp += (uint32_t)output->samples_per_packet;
 
-        // Pacing régulier haute précision (1ms)
+        // Pacing régulier haute précision (1ms) sans rafale de rattrapage
         target_time_ns += packet_duration_ns;
-        uint64_t now_ns = audio_get_monotonic_time_ns();
 
         if (target_time_ns > now_ns) {
             uint64_t sleep_ns = target_time_ns - now_ns;
@@ -378,8 +486,8 @@ static void* aes67_sender_thread(void* arg) {
             ts.tv_sec = (time_t)(sleep_ns / 1000000000ULL);
             ts.tv_nsec = (long)(sleep_ns % 1000000000ULL);
             nanosleep(&ts, &ts);
-        } else if (now_ns > target_time_ns + 50000000ULL) {
-            // Retard > 50ms (ex: suspension de machine) : resynchroniser target_time pour éviter les rafales
+        } else if (now_ns > target_time_ns + (2 * packet_duration_ns)) {
+            // Retard > 2 paquets (2ms) : resynchroniser immédiatement target_time pour interdire toute rafale
             target_time_ns = now_ns;
         }
     }
@@ -510,7 +618,7 @@ bool aes67_output_is_active(const aes67_output_t* output) {
     return output && output->initialized && output->config.active;
 }
 
-// Configuration de la destination
+// Configuration de la destination (supporte Unicast et Multicast dynamiquement)
 int aes67_output_set_destination(aes67_output_t* output, const char* ip, int port) {
     if (!output || !ip) {
         return -1;
@@ -519,8 +627,17 @@ int aes67_output_set_destination(aes67_output_t* output, const char* ip, int por
     strncpy(output->config.destination_ip, ip, sizeof(output->config.destination_ip) - 1);
     output->config.destination_ip[sizeof(output->config.destination_ip) - 1] = '\0';
     output->config.destination_port = port;
+    output->config.multicast = aes67_is_multicast_ip(output->config.destination_ip);
 
-    printf("AES67: Destination configurée - %s:%d\n", ip, port);
+    if (output->initialized) {
+        aes67_output_generate_sdp(output);
+        if (!output->config.multicast && !cfg.aes67.sap) {
+            aes67_output_stop_sap_announcements(output);
+        }
+    }
+
+    printf("AES67: Destination configurée - %s:%d (%s)\n",
+           ip, port, output->config.multicast ? "MULTICAST" : "UNICAST");
     return 0;
 }
 
@@ -653,10 +770,16 @@ int aes67_output_get_latency_ms(const aes67_output_t* output) {
     return 10;
 }
 
-// Démarrer les annonces SAP
+// Démarrer les annonces SAP (uniquement pertinent en mode Multicast)
 int aes67_output_start_sap_announcements(aes67_output_t* output) {
     if (!output || !output->initialized) {
         return -1;
+    }
+
+    if (!output->config.multicast) {
+        printf("AES67: Mode Unicast détecté (%s) - annonces multicast SAP désactivées\n",
+               output->config.destination_ip);
+        return 0;
     }
     
     // Générer le SDP si pas encore fait
@@ -718,10 +841,19 @@ int aes67_output_enable(aes67_output_t* output) {
     
     output->config.active = true;
     
-    // Démarrer les annonces SAP quand AES67 est activé
-    aes67_output_start_sap_announcements(output);
+    // Générer la description SDP à jour (Unicast ou Multicast)
+    aes67_output_generate_sdp(output);
+
+    // Démarrer les annonces SAP uniquement si explicitement activé dans la config
+    if (cfg.aes67.sap && output->config.multicast) {
+        aes67_output_start_sap_announcements(output);
+        printf("AES67: Sortie activée (Multicast + annonces SAP)\n");
+    } else {
+        printf("AES67: Sortie activée (%s vers %s:%d, sans SAP)\n",
+               output->config.multicast ? "Multicast" : "Unicast",
+               output->config.destination_ip, output->config.destination_port);
+    }
     
-    printf("AES67: Sortie activée avec annonces SAP\n");
     return 0;
 }
 
@@ -760,17 +892,18 @@ int aes67_output_set_sap_enabled(aes67_output_t* output, bool enable) {
 
 int aes67_output_set_ttl(aes67_output_t* output, int ttl) {
     if (!output) return -1;
-    output->config.ttl = ttl;
+    output->config.ttl = (ttl >= 1 && ttl <= 255) ? ttl : 1;
+    output->sap_state.config.sap_ttl = (uint8_t)output->config.ttl;
     if (aes67_socket >= 0) {
-        setsockopt(aes67_socket, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+        setsockopt(aes67_socket, IPPROTO_IP, IP_MULTICAST_TTL, &output->config.ttl, sizeof(output->config.ttl));
     }
     return 0;
 }
 
 int aes67_output_set_dscp(aes67_output_t* output, int dscp) {
     if (!output) return -1;
-    output->config.dscp = dscp;
-    int tos = (dscp & 0x3F) << 2;
+    output->config.dscp = (dscp >= 0 && dscp <= 63) ? dscp : 0;
+    int tos = (output->config.dscp & 0x3F) << 2;
     if (aes67_socket >= 0) {
         setsockopt(aes67_socket, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
     }
@@ -781,7 +914,9 @@ int aes67_output_set_interface(aes67_output_t* output, const char* if_addr) {
     if (!output || !if_addr) return -1;
     strncpy(output->config.outgoing_if, if_addr, sizeof(output->config.outgoing_if) - 1);
     output->config.outgoing_if[sizeof(output->config.outgoing_if) - 1] = '\0';
-    if (aes67_socket >= 0) {
+    strncpy(output->sap_state.config.outgoing_if, if_addr, sizeof(output->sap_state.config.outgoing_if) - 1);
+    output->sap_state.config.outgoing_if[sizeof(output->sap_state.config.outgoing_if) - 1] = '\0';
+    if (aes67_socket >= 0 && output->config.outgoing_if[0] != '\0') {
         struct in_addr ifa; ifa.s_addr = inet_addr(output->config.outgoing_if);
         if (ifa.s_addr != INADDR_NONE) {
             setsockopt(aes67_socket, IPPROTO_IP, IP_MULTICAST_IF, &ifa, sizeof(ifa));

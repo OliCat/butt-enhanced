@@ -13,8 +13,12 @@
 #include <mach-o/dyld.h>
 #endif
 
-// Define macOS compatibility for StereoTool SDK
+// Define platform compatibility for StereoTool SDK headers
+#ifdef __APPLE__
 #define _ST_MAC
+#elif defined(__linux__)
+#define _ST_LINUX
+#endif
 
 // Include StereoTool SDK headers
 #include "stereo_tool_sdk/Generic_StereoTool.h"
@@ -84,8 +88,10 @@ static int load_stereo_tool_library(void) {
         snprintf(bundle_lib_path, sizeof(bundle_lib_path), "%s/%s", bundle_fw_path, lib_name);
     }
     
-    // Try to load the library - Bundle first, then system paths
+    // Try to load the library - env override first, then Bundle (macOS), then system paths
+    const char* env_lib = getenv("BUTT_STEREOTOOL_LIB");
     const char* lib_paths[] = {
+        (env_lib && env_lib[0] != '\0') ? env_lib : NULL,
         bundle_fw_path ? bundle_lib_path : NULL,
 #ifdef __APPLE__
         "../libStereoTool_992/libStereoTool64.dylib",
@@ -97,16 +103,16 @@ static int load_stereo_tool_library(void) {
         "/usr/lib/libStereoTool64.so",
         "/usr/local/lib/libStereoTool64.so",
         "/usr/lib/x86_64-linux-gnu/libStereoTool64.so",
+        "/usr/lib/aarch64-linux-gnu/libStereoTool64.so",
         "/usr/lib/libStereoTool.so",
         "/usr/local/lib/libStereoTool.so",
         "../libStereoTool_992/libStereoTool64.so",
         "../libStereoTool_1051/lib/Linux/x86_64/libStereoTool64.so",
 #endif
-        NULL
     };
     
-    for (int i = 0; lib_paths[i]; i++) {
-        if (lib_paths[i] == NULL) continue;
+    for (size_t i = 0; i < sizeof(lib_paths) / sizeof(lib_paths[0]); i++) {
+        if (lib_paths[i] == NULL || lib_paths[i][0] == '\0') continue;
         st_library = dlopen(lib_paths[i], RTLD_LAZY);
         if (st_library) {
             char info_msg[256];

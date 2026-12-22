@@ -16,6 +16,8 @@
 #ifndef FL_FUNCS_H
 #define FL_FUNCS_H
 
+#include <stddef.h>
+#include <stdio.h>
 #include <FL/fl_ask.H>
 
 // Fonction personnalisée pour vérifier les signaux de fermeture

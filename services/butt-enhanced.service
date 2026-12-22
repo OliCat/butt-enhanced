@@ -1,0 +1,22 @@
+[Unit]
+Description=BUTT Enhanced Studio Broadcast Engine (Headless Mode)
+Documentation=https://libretime.causecommune.fm
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/butt -H
+Environment="BUTT_WEB_BIND=0.0.0.0"
+Environment="BUTT_WEB_PORT=8080"
+KillSignal=SIGTERM
+TimeoutStopSec=10
+Restart=on-failure
+RestartSec=3
+Nice=-10
+LimitRTPRIO=95
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=default.target
+

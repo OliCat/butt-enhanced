@@ -12,13 +12,20 @@
 #include "timer.h"
 #include "vu_meter.h"
 #include <FL/Fl.H>
+#include <arpa/inet.h>
 #include <dirent.h>
+#include <limits.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <libgen.h>
+#include <mach-o/dyld.h>
+#endif
 
 #include "FLTK/fl_callbacks.h"
 #include "FLTK/fl_funcs.h"
@@ -30,14 +37,22 @@ extern void disconnect_on_main_thread(void *userdata);
 extern void start_record_on_main_thread(void *userdata);
 extern void stop_record_on_main_thread(void *userdata);
 
-// Atomic listener count from fl_timer_funcs.cpp
+// Atomic listener count and reconnect telemetry from fl_timer_funcs.cpp
 extern atom_int_t g_listener_count;
+extern atom_int_t g_reconnect_count;
+extern atom_int_t g_is_reconnecting;
+
+// Silence & signal detection states from port_audio.cpp
+extern bool silence_detected;
+extern bool signal_detected;
 
 // Peak and instant dB levels from vu_meter.cpp
 extern float left_peak_dB;
 extern float right_peak_dB;
 extern float left_instant_dB;
 extern float right_instant_dB;
+
+static float s_visual_silence_alert_sec = 10.0f;
 
 static struct mg_mgr mgr;
 static struct mg_connection *nc;
@@ -69,6 +84,41 @@ static void generate_auth_token(void) {
 
 const char *web_api_get_token(void) { return auth_token; }
 
+static const char *get_executable_dir(void) {
+  static char exe_dir[PATH_MAX] = {0};
+  static bool initialized = false;
+  if (initialized)
+    return exe_dir;
+
+#ifdef __APPLE__
+  char exe_path[PATH_MAX] = {0};
+  uint32_t size = sizeof(exe_path);
+  if (_NSGetExecutablePath(exe_path, &size) == 0) {
+    char resolved[PATH_MAX] = {0};
+    const char *src = realpath(exe_path, resolved) ? resolved : exe_path;
+    char *copy = strdup(src);
+    if (copy) {
+      snprintf(exe_dir, sizeof(exe_dir), "%s", dirname(copy));
+      free(copy);
+    }
+  }
+#elif defined(__linux__)
+  char exe_path[PATH_MAX] = {0};
+  ssize_t len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+  if (len > 0) {
+    exe_path[len] = '\0';
+    char *slash = strrchr(exe_path, '/');
+    if (slash)
+      *slash = '\0';
+    snprintf(exe_dir, sizeof(exe_dir), "%s", exe_path);
+  }
+#endif
+  initialized = true;
+  return exe_dir;
+}
+
+static uint64_t g_last_preset_scan_ms = 0;
+
 // UI synchronization callbacks executed on the main GUI/headless thread
 static void switch_audio_device_on_main_thread(void *userdata) {
   int idx = (int)(intptr_t)userdata;
@@ -93,6 +143,7 @@ static void switch_audio_device_on_main_thread(void *userdata) {
       }
       update_channel_lists();
     }
+    cfg_write_file(NULL);
   }
 }
 
@@ -100,10 +151,18 @@ static void switch_server_on_main_thread(void *userdata) {
   int idx = (int)(intptr_t)userdata;
   if (idx >= 0 && idx < cfg.main.num_of_srv) {
     cfg.selected_srv = idx;
+    if (cfg.srv && cfg.srv[idx] && cfg.srv[idx]->name) {
+      cfg.main.srv =
+          (char *)realloc(cfg.main.srv, strlen(cfg.srv[idx]->name) + 1);
+      if (cfg.main.srv) {
+        strcpy(cfg.main.srv, cfg.srv[idx]->name);
+      }
+    }
     if (!g_headless_mode && fl_g && fl_g->choice_cfg_act_srv) {
       fl_g->choice_cfg_act_srv->value(idx);
       choice_cfg_act_srv_cb();
     }
+    cfg_write_file(NULL);
   }
 }
 
@@ -119,8 +178,13 @@ static void update_st_ui_on_main_thread(void *userdata) {
 
 static void update_aes67_ui_on_main_thread(void *userdata) {
   (void)userdata;
-  if (!g_headless_mode && fl_g && fl_g->check_aes67_enable) {
-    fl_g->check_aes67_enable->value(cfg.aes67.active);
+  if (!g_headless_mode && fl_g) {
+    if (fl_g->check_aes67_enable)
+      fl_g->check_aes67_enable->value(cfg.aes67.active);
+    if (fl_g->input_aes67_ip && cfg.aes67.ip)
+      fl_g->input_aes67_ip->value(cfg.aes67.ip);
+    if (fl_g->input_aes67_port && cfg.aes67.port > 0)
+      fl_g->input_aes67_port->value(cfg.aes67.port);
   }
 }
 
@@ -137,6 +201,16 @@ struct st_toggle_cmd {
 struct st_preset_cmd {
   bool is_stream;
   char *path;
+};
+
+struct aes67_cfg_cmd {
+  char ip[64];
+  int port;
+};
+
+struct silence_cfg_cmd {
+  float threshold_db;    // positive dB value stored in cfg.audio.silence_level (e.g. 50.0 for -50 dB)
+  float alert_delay_sec; // visual alert delay in seconds
 };
 
 static void dispatch_to_main_thread(void (*cb)(void *), void *data) {
@@ -175,6 +249,7 @@ static void toggle_stereotool_on_main_thread(void *userdata) {
 
   free(c);
   update_st_ui_on_main_thread(NULL);
+  cfg_write_file(NULL);
 }
 
 static void load_st_preset_on_main_thread(void *userdata) {
@@ -188,10 +263,12 @@ static void load_st_preset_on_main_thread(void *userdata) {
 
   free(*slot);
   *slot = c->path; // ownership transferred
-  if (st->instance)
+  if (st->instance && *slot && strlen(*slot) > 0)
     stereo_tool_load_preset(st, *slot);
 
+  g_last_preset_scan_ms = 0; // force preset cache refresh
   free(c);
+  cfg_write_file(NULL);
 }
 
 static void toggle_aes67_on_main_thread(void *userdata) {
@@ -207,6 +284,69 @@ static void toggle_aes67_on_main_thread(void *userdata) {
       aes67_output_disable(aes);
   }
   update_aes67_ui_on_main_thread(NULL);
+  cfg_write_file(NULL);
+}
+
+static void set_aes67_config_on_main_thread(void *userdata) {
+  aes67_cfg_cmd *c = (aes67_cfg_cmd *)userdata;
+  if (!c)
+    return;
+
+  if (cfg.aes67.ip)
+    free(cfg.aes67.ip);
+  cfg.aes67.ip = strdup(c->ip);
+  cfg.aes67.port = c->port;
+
+  aes67_output_t *aes = aes67_output_get_global_instance();
+  if (aes) {
+    aes67_output_set_destination(aes, c->ip, c->port);
+  }
+
+  free(c);
+  update_aes67_ui_on_main_thread(NULL);
+  cfg_write_file(NULL);
+}
+
+static void toggle_aes67_ptp_on_main_thread(void *userdata) {
+  int enable = (int)(intptr_t)userdata; // -1 = toggle
+  int new_val = (enable < 0) ? !cfg.aes67.ptp : enable;
+  cfg.aes67.ptp = new_val;
+
+  aes67_output_t *aes = aes67_output_get_global_instance();
+  if (aes) {
+    aes67_output_set_ptp_enabled(aes, new_val != 0);
+  }
+  if (!g_headless_mode && fl_g && fl_g->check_aes67_ptp) {
+    fl_g->check_aes67_ptp->value(new_val);
+  }
+  cfg_write_file(NULL);
+}
+
+static void set_silence_config_on_main_thread(void *userdata) {
+  silence_cfg_cmd *c = (silence_cfg_cmd *)userdata;
+  if (!c)
+    return;
+
+  if (c->threshold_db >= 10.0f && c->threshold_db <= 90.0f) {
+    cfg.audio.silence_level = c->threshold_db;
+  }
+  if (c->alert_delay_sec >= 1.0f && c->alert_delay_sec <= 300.0f) {
+    s_visual_silence_alert_sec = c->alert_delay_sec;
+    cfg.main.silence_threshold = c->alert_delay_sec;
+  }
+
+  free(c);
+  cfg_write_file(NULL);
+}
+
+static void toggle_auto_reconnect_on_main_thread(void *userdata) {
+  int enable = (int)(intptr_t)userdata; // -1 = toggle
+  int new_val = (enable < 0) ? !cfg.main.force_reconnecting : enable;
+  cfg.main.force_reconnecting = new_val;
+  if (!g_headless_mode && fl_g && fl_g->check_cfg_connect) {
+    // Keep config saved
+  }
+  cfg_write_file(NULL);
 }
 
 static void add_preset_if_unique(cJSON *arr, const char *name,
@@ -215,7 +355,9 @@ static void add_preset_if_unique(cJSON *arr, const char *name,
   for (int i = 0; i < size; i++) {
     cJSON *item = cJSON_GetArrayItem(arr, i);
     cJSON *p = cJSON_GetObjectItem(item, "path");
-    if (p && p->valuestring && strcmp(p->valuestring, path) == 0) {
+    cJSON *n = cJSON_GetObjectItem(item, "name");
+    if ((p && p->valuestring && strcmp(p->valuestring, path) == 0) ||
+        (n && n->valuestring && strcmp(n->valuestring, name) == 0)) {
       return;
     }
   }
@@ -245,32 +387,66 @@ static void scan_presets_dir(cJSON *arr, const char *dir_path) {
 }
 
 static void populate_presets_array(cJSON *arr) {
-  // 1. Current working directory presets/
-  scan_presets_dir(arr, "./presets");
-  scan_presets_dir(arr, "presets");
+  static cJSON *s_cached_presets = NULL;
+  uint64_t now = mg_millis();
 
-  // 2. ~/.butt/presets/ and ~/.butt
-  const char *home = getenv("HOME");
-  if (home) {
-    char user_presets[1024];
-    snprintf(user_presets, sizeof(user_presets), "%s/.butt/presets", home);
-    scan_presets_dir(arr, user_presets);
-    snprintf(user_presets, sizeof(user_presets), "%s/.butt", home);
-    scan_presets_dir(arr, user_presets);
+  if (!s_cached_presets || (now - g_last_preset_scan_ms) >= 5000) {
+    if (s_cached_presets)
+      cJSON_Delete(s_cached_presets);
+    s_cached_presets = cJSON_CreateArray();
+    g_last_preset_scan_ms = now;
+
+    // 1. Bundle macOS / executable relative presets
+    const char *exe_dir = get_executable_dir();
+    if (exe_dir && exe_dir[0] != '\0') {
+      char bundle_presets[PATH_MAX];
+      snprintf(bundle_presets, sizeof(bundle_presets), "%s/../Resources/presets",
+               exe_dir);
+      scan_presets_dir(s_cached_presets, bundle_presets);
+      snprintf(bundle_presets, sizeof(bundle_presets), "%s/presets", exe_dir);
+      scan_presets_dir(s_cached_presets, bundle_presets);
+    }
+
+    // 2. Current working directory presets/
+    scan_presets_dir(s_cached_presets, "./presets");
+    scan_presets_dir(s_cached_presets, "presets");
+
+    // 3. ~/.butt/presets/ and ~/.butt
+    const char *home = getenv("HOME");
+    if (home) {
+      char user_presets[1024];
+      snprintf(user_presets, sizeof(user_presets), "%s/.butt/presets", home);
+      scan_presets_dir(s_cached_presets, user_presets);
+      snprintf(user_presets, sizeof(user_presets), "%s/.butt", home);
+      scan_presets_dir(s_cached_presets, user_presets);
+    }
+
+    // 4. Linux system share presets
+    scan_presets_dir(s_cached_presets, "/usr/share/butt/presets");
+
+    // 5. Current active stream/rec presets
+    if (cfg.stereo_tool.preset_file_stream &&
+        strlen(cfg.stereo_tool.preset_file_stream) > 0) {
+      const char *base = strrchr(cfg.stereo_tool.preset_file_stream, '/');
+      base = base ? base + 1 : cfg.stereo_tool.preset_file_stream;
+      add_preset_if_unique(s_cached_presets, base,
+                           cfg.stereo_tool.preset_file_stream);
+    }
+    if (cfg.stereo_tool.preset_file_rec &&
+        strlen(cfg.stereo_tool.preset_file_rec) > 0) {
+      const char *base = strrchr(cfg.stereo_tool.preset_file_rec, '/');
+      base = base ? base + 1 : cfg.stereo_tool.preset_file_rec;
+      add_preset_if_unique(s_cached_presets, base,
+                           cfg.stereo_tool.preset_file_rec);
+    }
   }
 
-  // 3. Current active stream/rec presets
-  if (cfg.stereo_tool.preset_file_stream &&
-      strlen(cfg.stereo_tool.preset_file_stream) > 0) {
-    const char *base = strrchr(cfg.stereo_tool.preset_file_stream, '/');
-    base = base ? base + 1 : cfg.stereo_tool.preset_file_stream;
-    add_preset_if_unique(arr, base, cfg.stereo_tool.preset_file_stream);
-  }
-  if (cfg.stereo_tool.preset_file_rec &&
-      strlen(cfg.stereo_tool.preset_file_rec) > 0) {
-    const char *base = strrchr(cfg.stereo_tool.preset_file_rec, '/');
-    base = base ? base + 1 : cfg.stereo_tool.preset_file_rec;
-    add_preset_if_unique(arr, base, cfg.stereo_tool.preset_file_rec);
+  int count = cJSON_GetArraySize(s_cached_presets);
+  for (int i = 0; i < count; i++) {
+    cJSON *item = cJSON_GetArrayItem(s_cached_presets, i);
+    if (item) {
+      cJSON_AddItemToArray(arr, cJSON_Duplicate(item, 1));
+    }
   }
 }
 
@@ -289,6 +465,92 @@ static char *get_status_json(void) {
 
   int listeners = atom_get_int(&g_listener_count);
   cJSON_AddNumberToObject(root, "listeners", listeners >= 0 ? listeners : 0);
+
+  // Santé du flux Icecast & Débit effectif temps réel
+  static uint64_t s_last_rate_ms = 0;
+  static double s_last_kbytes = 0.0;
+  static double s_effective_kbps = 0.0;
+  uint64_t now_ms = mg_millis();
+
+  if (connected) {
+    if (s_last_rate_ms == 0 || kbytes_sent < s_last_kbytes) {
+      s_last_rate_ms = now_ms;
+      s_last_kbytes = kbytes_sent;
+      s_effective_kbps = (double)(cfg.audio.bitrate ? cfg.audio.bitrate : 128);
+    } else if (now_ms - s_last_rate_ms >= 1000) {
+      double dt_s = (double)(now_ms - s_last_rate_ms) / 1000.0;
+      double dkb = kbytes_sent - s_last_kbytes;
+      double inst_kbps = (dkb * 8.0) / dt_s;
+      s_effective_kbps = (0.4 * inst_kbps) + (0.6 * s_effective_kbps);
+      s_last_rate_ms = now_ms;
+      s_last_kbytes = kbytes_sent;
+    }
+  } else {
+    s_last_rate_ms = 0;
+    s_last_kbytes = 0.0;
+    s_effective_kbps = 0.0;
+  }
+
+  bool is_reconnecting =
+      (try_to_connect != 0) || (atom_get_int(&g_is_reconnecting) != 0);
+  int reconnect_cnt = atom_get_int(&g_reconnect_count);
+
+  cJSON *health_obj = cJSON_AddObjectToObject(root, "stream_health");
+  cJSON_AddBoolToObject(health_obj, "connected", connected);
+  cJSON_AddBoolToObject(health_obj, "reconnecting", is_reconnecting);
+  cJSON_AddBoolToObject(health_obj, "auto_reconnect",
+                        cfg.main.force_reconnecting != 0);
+  cJSON_AddNumberToObject(health_obj, "reconnect_delay_sec",
+                          cfg.main.reconnect_delay > 0 ? cfg.main.reconnect_delay
+                                                       : 1);
+  cJSON_AddNumberToObject(health_obj, "reconnect_count", reconnect_cnt);
+  cJSON_AddNumberToObject(health_obj, "target_kbps",
+                          cfg.audio.bitrate ? cfg.audio.bitrate : 128);
+  cJSON_AddNumberToObject(health_obj, "effective_kbps", s_effective_kbps);
+  cJSON_AddNumberToObject(health_obj, "uptime_seconds", stream_sec);
+  cJSON_AddNumberToObject(health_obj, "kbytes_sent", kbytes_sent);
+
+  // Détecteur de silence visuel (Blanc Antenne)
+  static uint64_t s_silence_start_ms = 0;
+  static bool s_silence_cfg_init = false;
+  if (!s_silence_cfg_init) {
+    if (cfg.main.silence_threshold >= 1.0f &&
+        cfg.main.silence_threshold <= 300.0f) {
+      s_visual_silence_alert_sec = cfg.main.silence_threshold;
+    }
+    s_silence_cfg_init = true;
+  }
+
+  float silence_level_pos =
+      (cfg.audio.silence_level > 0.0f) ? cfg.audio.silence_level : 50.0f;
+  float silence_thresh_db = -silence_level_pos;
+  float max_inst_db =
+      (left_instant_dB > right_instant_dB) ? left_instant_dB : right_instant_dB;
+  bool is_silent_now = silence_detected || (max_inst_db < silence_thresh_db);
+
+  double silence_dur_sec = 0.0;
+  if (is_silent_now) {
+    if (s_silence_start_ms == 0) {
+      s_silence_start_ms = now_ms;
+    }
+    silence_dur_sec = (double)(now_ms - s_silence_start_ms) / 1000.0;
+  } else {
+    s_silence_start_ms = 0;
+    silence_dur_sec = 0.0;
+  }
+
+  bool silence_alarm =
+      (silence_dur_sec >= (double)s_visual_silence_alert_sec);
+
+  cJSON *sil_obj = cJSON_AddObjectToObject(root, "silence");
+  cJSON_AddBoolToObject(sil_obj, "detected", is_silent_now);
+  cJSON_AddBoolToObject(sil_obj, "alarm", silence_alarm);
+  cJSON_AddNumberToObject(sil_obj, "duration_seconds", silence_dur_sec);
+  cJSON_AddNumberToObject(sil_obj, "threshold_db", silence_thresh_db);
+  cJSON_AddNumberToObject(sil_obj, "alert_delay_seconds",
+                          s_visual_silence_alert_sec);
+  cJSON_AddBoolToObject(sil_obj, "auto_stop_enabled",
+                        cfg.main.silence_detection != 0);
 
   // VU meters
   cJSON *vu = cJSON_AddObjectToObject(root, "vu");
@@ -419,25 +681,59 @@ static char *get_status_json(void) {
   cJSON *aes_obj = cJSON_AddObjectToObject(root, "aes67");
   aes67_output_t *aes_inst = aes67_output_get_global_instance();
   bool aes_active = aes_inst && aes67_output_is_active(aes_inst);
+  const char *aes_ip = (cfg.aes67.ip && strlen(cfg.aes67.ip) > 0)
+                           ? cfg.aes67.ip
+                           : "239.69.145.58";
+  int aes_port = cfg.aes67.port ? cfg.aes67.port : 5004;
+  bool is_mcast = aes67_is_multicast_ip(aes_ip);
   cJSON_AddBoolToObject(aes_obj, "active", aes_active);
-  cJSON_AddStringToObject(aes_obj, "destination_ip",
-                          (cfg.aes67.ip && strlen(cfg.aes67.ip) > 0)
-                              ? cfg.aes67.ip
-                              : "239.69.145.58");
-  cJSON_AddNumberToObject(aes_obj, "destination_port",
-                          cfg.aes67.port ? cfg.aes67.port : 5004);
+  cJSON_AddStringToObject(aes_obj, "destination_ip", aes_ip);
+  cJSON_AddNumberToObject(aes_obj, "destination_port", aes_port);
+  cJSON_AddBoolToObject(aes_obj, "multicast", is_mcast);
   cJSON_AddNumberToObject(aes_obj, "sample_rate",
                           cfg.audio.samplerate ? cfg.audio.samplerate : 48000);
   cJSON_AddNumberToObject(aes_obj, "channels", 2);
-  cJSON_AddNumberToObject(aes_obj, "bit_depth", 24);
+  cJSON_AddNumberToObject(
+      aes_obj, "bit_depth",
+      (aes_inst && aes_inst->initialized) ? aes_inst->config.bit_depth : 24);
+  cJSON_AddNumberToObject(aes_obj, "ttl", cfg.aes67.ttl);
+  cJSON_AddNumberToObject(aes_obj, "dscp", cfg.aes67.dscp);
   cJSON_AddBoolToObject(aes_obj, "ptp_enabled", cfg.aes67.ptp != 0);
   cJSON_AddBoolToObject(aes_obj, "sap_enabled", cfg.aes67.sap != 0);
   cJSON_AddNumberToObject(aes_obj, "packets_sent",
                           aes_inst ? (double)aes_inst->packets_sent : 0);
   cJSON_AddNumberToObject(aes_obj, "bytes_sent",
                           aes_inst ? (double)aes_inst->bytes_sent : 0);
+  cJSON_AddNumberToObject(aes_obj, "send_errors",
+                          aes_inst ? (double)aes_inst->send_errors : 0);
+  cJSON_AddNumberToObject(aes_obj, "rb_underruns",
+                          aes_inst ? (double)aes_inst->rb_underruns : 0);
+  cJSON_AddNumberToObject(aes_obj, "pps",
+                          (aes_inst && aes_active) ? aes_inst->current_pps : 0);
+  cJSON_AddNumberToObject(
+      aes_obj, "bitrate_kbps",
+      (aes_inst && aes_active) ? aes_inst->current_kbps : 0);
+  cJSON_AddNumberToObject(aes_obj, "jitter_us",
+                          aes_inst ? aes_inst->jitter_us : 0);
   cJSON_AddNumberToObject(aes_obj, "last_interval_us",
                           aes_inst ? aes_inst->last_interval_us : 0);
+  cJSON_AddBoolToObject(
+      aes_obj, "ptp_synchronized",
+      (aes_inst && ptp_is_synchronized(&aes_inst->ptp_state)));
+  cJSON_AddNumberToObject(
+      aes_obj, "ptp_offset_ns",
+      aes_inst ? (double)ptp_get_offset_from_master(&aes_inst->ptp_state) : 0);
+  cJSON_AddNumberToObject(
+      aes_obj, "ptp_sync_count",
+      aes_inst ? (double)aes_inst->ptp_state.sync_count : 0);
+  char ptp_id_str[32] = "0x0000000000000000";
+  if (aes_inst && aes_inst->ptp_state.initialized) {
+    snprintf(ptp_id_str, sizeof(ptp_id_str), "0x%016llX",
+             (unsigned long long)aes_inst->ptp_state.config.local_clock_id);
+  }
+  cJSON_AddStringToObject(aes_obj, "ptp_clock_id", ptp_id_str);
+  const char *sdp_str = aes_inst ? aes67_output_get_sdp(aes_inst) : NULL;
+  cJSON_AddStringToObject(aes_obj, "sdp", sdp_str ? sdp_str : "");
 
   char *json_str = cJSON_PrintUnformatted(root);
   cJSON_Delete(root);
@@ -445,7 +741,20 @@ static char *get_status_json(void) {
 }
 
 static bool check_auth(struct mg_http_message *hm) {
-  // Extraire le header Authorization
+  const char *env_auth = getenv("BUTT_WEB_AUTH");
+  // Par défaut, l'accès local au Web Dashboard est libre sauf si BUTT_WEB_AUTH=1
+  if (!env_auth || (strcmp(env_auth, "1") != 0 && strcasecmp(env_auth, "true") != 0)) {
+    return true;
+  }
+
+  // 1. Vérifier query param ?token=... (nécessaire pour les navigateurs WebSocket)
+  char token_param[64] = {0};
+  mg_http_get_var(&hm->query, "token", token_param, sizeof(token_param));
+  if (token_param[0] != '\0' && strcmp(token_param, auth_token) == 0) {
+    return true;
+  }
+
+  // 2. Extraire le header Authorization
   struct mg_str *auth_hdr = mg_http_get_header(hm, "Authorization");
   if (auth_hdr == NULL) {
     return false;
@@ -467,12 +776,9 @@ static bool check_auth(struct mg_http_message *hm) {
 
 static const char *security_headers =
     "Content-Type: application/json\r\n"
-    "Access-Control-Allow-Origin: http://localhost:5173\r\n"
-    "Access-Control-Allow-Methods: GET, POST\r\n"
-    "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
-    "X-Content-Type-Options: nosniff\r\n"
-    "X-Frame-Options: DENY\r\n"
-    "Content-Security-Policy: default-src 'self'\r\n";
+    "Access-Control-Allow-Origin: *\r\n"
+    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+    "Access-Control-Allow-Headers: Authorization, Content-Type\r\n";
 
 static void handle_api_status(struct mg_connection *c,
                               struct mg_http_message *hm) {
@@ -592,21 +898,53 @@ static void handle_api_control(struct mg_connection *c,
 
     if (strlen(preset) > 0) {
       bool is_stream = (strcmp(target, "rec") != 0);
-      char full_path[1024];
+      char full_path[PATH_MAX] = {0};
       if (preset[0] == '/' || strstr(preset, ":\\") != NULL) {
         snprintf(full_path, sizeof(full_path), "%s", preset);
       } else {
-        // Check ./presets/preset, then ~/.butt/presets/preset
-        snprintf(full_path, sizeof(full_path), "presets/%s", preset);
-        if (access(full_path, R_OK) != 0) {
+        // Chercher dans: bundle Resources/presets, ./presets, ~/.butt/presets, ~/.butt, /usr/share/butt/presets
+        bool found = false;
+        const char *exe_dir = get_executable_dir();
+        if (exe_dir && exe_dir[0] != '\0') {
+          snprintf(full_path, sizeof(full_path), "%s/../Resources/presets/%s",
+                   exe_dir, preset);
+          if (access(full_path, R_OK) == 0)
+            found = true;
+          if (!found) {
+            snprintf(full_path, sizeof(full_path), "%s/presets/%s", exe_dir,
+                     preset);
+            if (access(full_path, R_OK) == 0)
+              found = true;
+          }
+        }
+        if (!found) {
+          snprintf(full_path, sizeof(full_path), "presets/%s", preset);
+          if (access(full_path, R_OK) == 0)
+            found = true;
+        }
+        if (!found) {
           const char *home = getenv("HOME");
           if (home) {
             snprintf(full_path, sizeof(full_path), "%s/.butt/presets/%s", home,
                      preset);
-            if (access(full_path, R_OK) != 0) {
-              snprintf(full_path, sizeof(full_path), "%s", preset);
+            if (access(full_path, R_OK) == 0)
+              found = true;
+            if (!found) {
+              snprintf(full_path, sizeof(full_path), "%s/.butt/%s", home,
+                       preset);
+              if (access(full_path, R_OK) == 0)
+                found = true;
             }
           }
+        }
+        if (!found) {
+          snprintf(full_path, sizeof(full_path), "/usr/share/butt/presets/%s",
+                   preset);
+          if (access(full_path, R_OK) == 0)
+            found = true;
+        }
+        if (!found) {
+          snprintf(full_path, sizeof(full_path), "%s", preset);
         }
       }
 
@@ -628,6 +966,61 @@ static void handle_api_control(struct mg_connection *c,
     int enable = (strlen(enable_str) > 0) ? atoi(enable_str) : -1;
     dispatch_to_main_thread(toggle_aes67_on_main_thread, (void *)(intptr_t)enable);
     success = true;
+  } else if (strcmp(cmd, "set_aes67_config") == 0) {
+    char ip_str[64] = {0};
+    char port_str[16] = {0};
+    mg_http_get_var(&hm->body, "ip", ip_str, sizeof(ip_str));
+    mg_http_get_var(&hm->body, "port", port_str, sizeof(port_str));
+    int new_port = (port_str[0] != '\0') ? atoi(port_str) : (cfg.aes67.port ? cfg.aes67.port : 5004);
+    struct in_addr check_addr;
+    if (ip_str[0] != '\0' && inet_pton(AF_INET, ip_str, &check_addr) == 1 &&
+        new_port > 0 && new_port <= 65535) {
+      aes67_cfg_cmd *ac = (aes67_cfg_cmd *)calloc(1, sizeof(aes67_cfg_cmd));
+      if (ac) {
+        strncpy(ac->ip, ip_str, sizeof(ac->ip) - 1);
+        ac->port = new_port;
+        dispatch_to_main_thread(set_aes67_config_on_main_thread, ac);
+        success = true;
+      } else {
+        success = false;
+      }
+    } else {
+      success = false;
+    }
+  } else if (strcmp(cmd, "toggle_aes67_ptp") == 0) {
+    char enable_str[16] = {0};
+    mg_http_get_var(&hm->body, "enable", enable_str, sizeof(enable_str));
+    int enable = (strlen(enable_str) > 0) ? atoi(enable_str) : -1;
+    dispatch_to_main_thread(toggle_aes67_ptp_on_main_thread,
+                            (void *)(intptr_t)enable);
+    success = true;
+  } else if (strcmp(cmd, "set_silence_config") == 0) {
+    char thresh_str[32] = {0};
+    char delay_str[32] = {0};
+    mg_http_get_var(&hm->body, "threshold_db", thresh_str, sizeof(thresh_str));
+    mg_http_get_var(&hm->body, "alert_delay_seconds", delay_str,
+                    sizeof(delay_str));
+    silence_cfg_cmd *sc =
+        (silence_cfg_cmd *)calloc(1, sizeof(silence_cfg_cmd));
+    if (sc) {
+      float t_db = (thresh_str[0] != '\0') ? (float)fabs(atof(thresh_str))
+                                           : cfg.audio.silence_level;
+      float d_sec = (delay_str[0] != '\0') ? (float)atof(delay_str)
+                                           : s_visual_silence_alert_sec;
+      sc->threshold_db = t_db;
+      sc->alert_delay_sec = d_sec;
+      dispatch_to_main_thread(set_silence_config_on_main_thread, sc);
+      success = true;
+    } else {
+      success = false;
+    }
+  } else if (strcmp(cmd, "toggle_auto_reconnect") == 0) {
+    char enable_str[16] = {0};
+    mg_http_get_var(&hm->body, "enable", enable_str, sizeof(enable_str));
+    int enable = (strlen(enable_str) > 0) ? atoi(enable_str) : -1;
+    dispatch_to_main_thread(toggle_auto_reconnect_on_main_thread,
+                            (void *)(intptr_t)enable);
+    success = true;
   } else {
     success = false;
   }
@@ -637,16 +1030,58 @@ static void handle_api_control(struct mg_connection *c,
 }
 
 static const char *get_web_dist_dir(void) {
+  static char s_resolved_dir[PATH_MAX] = {0};
+  if (s_resolved_dir[0] != '\0')
+    return s_resolved_dir;
+
+  // 1. Variable d'environnement explicite si fournie
+  const char *env_web_dir = getenv("BUTT_WEB_DIR");
+  if (env_web_dir && env_web_dir[0] != '\0') {
+    struct stat st;
+    if (stat(env_web_dir, &st) == 0 && S_ISDIR(st.st_mode)) {
+      snprintf(s_resolved_dir, sizeof(s_resolved_dir), "%s", env_web_dir);
+      return s_resolved_dir;
+    }
+  }
+
+  // 2. Chemins relatifs au binaire (Bundle macOS Contents/Resources/web-ui ou dev)
+  const char *exe_dir = get_executable_dir();
+  if (exe_dir && exe_dir[0] != '\0') {
+    const char *rel_candidates[] = {
+        "/../Resources/web-ui",
+        "/../Resources/web-ui/dist",
+        "/../web-ui/dist",
+        "/web-ui/dist",
+        NULL};
+    for (int i = 0; rel_candidates[i] != NULL; i++) {
+      char candidate[PATH_MAX];
+      snprintf(candidate, sizeof(candidate), "%s%s", exe_dir, rel_candidates[i]);
+      struct stat st;
+      if (stat(candidate, &st) == 0 && S_ISDIR(st.st_mode)) {
+        char real_buf[PATH_MAX];
+        if (realpath(candidate, real_buf))
+          snprintf(s_resolved_dir, sizeof(s_resolved_dir), "%s", real_buf);
+        else
+          snprintf(s_resolved_dir, sizeof(s_resolved_dir), "%s", candidate);
+        return s_resolved_dir;
+      }
+    }
+  }
+
+  // 3. Chemins relatifs au répertoire courant et installation Linux
   static const char *candidate_dirs[] = {
       "web-ui/dist", "./web-ui/dist", "../web-ui/dist", "/usr/share/butt/web-ui",
       NULL};
   for (int i = 0; candidate_dirs[i] != NULL; i++) {
     struct stat st;
     if (stat(candidate_dirs[i], &st) == 0 && S_ISDIR(st.st_mode)) {
-      return candidate_dirs[i];
+      snprintf(s_resolved_dir, sizeof(s_resolved_dir), "%s", candidate_dirs[i]);
+      return s_resolved_dir;
     }
   }
-  return "web-ui/dist";
+
+  snprintf(s_resolved_dir, sizeof(s_resolved_dir), "%s", "web-ui/dist");
+  return s_resolved_dir;
 }
 
 static void ev_handler(struct mg_connection *c, int ev, void *ev_data) {
@@ -697,13 +1132,23 @@ static void *server_worker(void *arg) {
 
     uint64_t now = mg_millis();
     if (now - last_push >= 50) { // 20Hz broadcast
-      char *json = get_status_json();
+      bool has_ws_client = false;
       for (struct mg_connection *c = mgr.conns; c != NULL; c = c->next) {
         if (c->is_websocket) {
-          mg_ws_send(c, json, strlen(json), 1); // 1 = WEBSOCKET_OP_TEXT
+          has_ws_client = true;
+          break;
         }
       }
-      free(json);
+      if (has_ws_client) {
+        char *json = get_status_json();
+        size_t json_len = strlen(json);
+        for (struct mg_connection *c = mgr.conns; c != NULL; c = c->next) {
+          if (c->is_websocket) {
+            mg_ws_send(c, json, json_len, 1); // 1 = WEBSOCKET_OP_TEXT
+          }
+        }
+        free(json);
+      }
       last_push = now;
     }
   }
@@ -760,15 +1205,22 @@ int web_api_start(int port) {
     return -1;
   }
 
+  const char *env_auth = getenv("BUTT_WEB_AUTH");
+  bool auth_enabled = (env_auth && (strcmp(env_auth, "1") == 0 || strcasecmp(env_auth, "true") == 0));
+
   printf("\n");
   printf("═══════════════════════════════════════════════════════════════\n");
   printf("  BUTT Web API started\n");
   printf("───────────────────────────────────────────────────────────────\n");
   printf("  Address:  %s\n", addr);
-  printf("  Token:    %s\n", auth_token);
-  printf("───────────────────────────────────────────────────────────────\n");
-  printf("  Use this token in Authorization header:\n");
-  printf("    Authorization: Bearer %s\n", auth_token);
+  printf("  Web UI:   %s\n", get_web_dist_dir());
+  if (auth_enabled) {
+    printf("  Auth:     Bearer Token ENABLED\n");
+    printf("  Token:    %s\n", auth_token);
+  } else {
+    printf("  Auth:     Standard (Local Web Dashboard ready)\n");
+    printf("            (To enforce token auth: export BUTT_WEB_AUTH=1)\n");
+  }
   printf("═══════════════════════════════════════════════════════════════\n");
   printf("\n");
 

@@ -2,11 +2,18 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <mutex>
 #include <queue>
 #include <stdio.h>
 #include <thread>
 #include <vector>
+
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#endif
+
+extern volatile sig_atomic_t g_shutdown_requested;
 
 struct Timer {
   int id;
@@ -64,10 +71,7 @@ int headless_add_timeout(double seconds, timer_callback_t callback,
 
 int headless_add_repeating_timeout(double seconds, timer_callback_t callback,
                                    void *userdata) {
-  int id = add_timer_internal(seconds, callback, userdata, true);
-  printf("[DEBUG]  HEADLESS_ADD_REPEATING: Timer créé avec ID=%d, seconds=%.3f, repeating=true\n", id, seconds);
-  fflush(stdout);
-  return id;
+  return add_timer_internal(seconds, callback, userdata, true);
 }
 
 void headless_remove_timeout(int timer_id) {
@@ -89,15 +93,9 @@ int headless_inject_command(timer_callback_t callback, void *userdata) {
 bool headless_is_running(void) { return g_running; }
 
 int headless_event_loop_run(void) {
-  printf("[DEBUG]  HEADLESS_LOOP: Démarrage de la boucle d'événements\n");
-  fflush(stdout);
-  
   g_running = true;
-  
-  printf("[DEBUG]  HEADLESS_LOOP: Boucle démarrée, g_running=%d\n", g_running ? 1 : 0);
-  fflush(stdout);
 
-  while (g_running) {
+  while (g_running && !g_shutdown_requested) {
     auto now = std::chrono::steady_clock::now();
 
     // 1. Process Commands (Thread-safe tasks injected from outside)
@@ -118,21 +116,6 @@ int headless_event_loop_run(void) {
     
     {
       std::lock_guard<std::mutex> lock(g_timer_mutex);
-      static int timer_loop_count = 0;
-      static bool first_log = true;
-      timer_loop_count++;
-      
-      if (first_log || timer_loop_count % 100 == 0) { // Log au début et toutes les secondes
-        printf("[DEBUG]  HEADLESS_LOOP: Itération #%d, %d timers actifs\n", timer_loop_count, (int)g_timers.size());
-        for (const auto& t : g_timers) {
-          auto now = std::chrono::steady_clock::now();
-          auto time_until_fire = std::chrono::duration<double>(t.next_fire - now).count();
-          printf("[DEBUG]  HEADLESS_LOOP:   Timer ID=%d, repeating=%d, active=%d, time_until_fire=%.3fs\n",
-                 t.id, t.repeating ? 1 : 0, t.active ? 1 : 0, time_until_fire);
-        }
-        fflush(stdout);
-        first_log = false;
-      }
       
       for (auto it = g_timers.begin(); it != g_timers.end();) {
         if (!it->active) {
@@ -141,12 +124,6 @@ int headless_event_loop_run(void) {
         }
 
         if (now >= it->next_fire) {
-          static int timer_fire_count = 0;
-          timer_fire_count++;
-          printf("[DEBUG]  HEADLESS_LOOP: Timer #%d à déclencher (ID=%d, repeating=%d, callback=%p)\n", 
-                 timer_fire_count, it->id, it->repeating ? 1 : 0, (void*)it->callback);
-          fflush(stdout);
-          
           // Collect callback to fire later (outside the mutex)
           if (it->callback) {
             callbacks_to_fire.push_back({it->callback, it->userdata});
@@ -169,16 +146,16 @@ int headless_event_loop_run(void) {
     
     // Fire callbacks OUTSIDE the mutex to avoid deadlock
     for (const auto& cb_pair : callbacks_to_fire) {
-      printf("[DEBUG]  HEADLESS_LOOP: Appel du callback %p...\n", (void*)cb_pair.first);
-      fflush(stdout);
       cb_pair.first(cb_pair.second);
-      printf("[DEBUG]  HEADLESS_LOOP: Callback terminé\n");
-      fflush(stdout);
     }
 
-    // Small sleep to prevent 100% CPU usage
-    // 10ms is enough for 100Hz precision (we need ~20-30Hz for VU-meters)
+    // On macOS, running CFRunLoopRunInMode on the main thread processes
+    // dispatch_get_main_queue(), CoreAudio device changes and TCC system permissions
+#ifdef __APPLE__
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.010, false);
+#else
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
+#endif
   }
 
   return 0;
