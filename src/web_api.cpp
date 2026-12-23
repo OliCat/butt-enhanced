@@ -1,4 +1,5 @@
 #include "web_api.h"
+#include "web_auth.h"
 #include "../config.h"
 #include "aes67_output.h"
 #include "atom.h"
@@ -59,27 +60,27 @@ static struct mg_connection *nc;
 static bool running = false;
 static pthread_t server_thread;
 
-// Authentication token (32 hex chars + null terminator)
-static char auth_token[33] = {0};
+// Code d'accès, conservé d'un démarrage à l'autre (voir web_auth.h)
+static char auth_token[WEB_TOKEN_MAX_LEN + 1] = {0};
+static char auth_token_path[PATH_MAX] = {0};
 
-static void generate_auth_token(void) {
-  FILE *fp = fopen("/dev/urandom", "rb");
-  if (fp) {
-    unsigned char bytes[16];
-    if (fread(bytes, 1, 16, fp) == 16) {
-      for (int i = 0; i < 16; i++) {
-        sprintf(auth_token + (i * 2), "%02x", bytes[i]);
-      }
+static bool init_auth_token(void) {
+  const char *env_token = getenv("BUTT_WEB_TOKEN");
+  if (env_token && env_token[0] != '\0') {
+    if (!web_token_is_valid(env_token)) {
+      fprintf(stderr, "Web API: BUTT_WEB_TOKEN must be %d to %d printable "
+                      "characters, without spaces\n",
+              WEB_TOKEN_MIN_LEN, WEB_TOKEN_MAX_LEN);
+      return false;
     }
-    fclose(fp);
+    snprintf(auth_token, sizeof(auth_token), "%s", env_token);
+    return true;
   }
-  if (auth_token[0] == '\0') {
-    // Fallback si /dev/urandom échoue
-    srand((unsigned)time(NULL) ^ getpid());
-    for (int i = 0; i < 16; i++) {
-      sprintf(auth_token + (i * 2), "%02x", rand() & 0xff);
-    }
-  }
+  const char *home = getenv("HOME");
+  snprintf(auth_token_path, sizeof(auth_token_path), "%s/.butt_web_token",
+           home ? home : ".");
+  return web_token_load_or_create(auth_token_path, auth_token,
+                                  sizeof(auth_token));
 }
 
 const char *web_api_get_token(void) { return auth_token; }
@@ -740,45 +741,33 @@ static char *get_status_json(void) {
   return json_str;
 }
 
-static bool check_auth(struct mg_http_message *hm) {
-  const char *env_auth = getenv("BUTT_WEB_AUTH");
-  // Par défaut, l'accès local au Web Dashboard est libre sauf si BUTT_WEB_AUTH=1
-  if (!env_auth || (strcmp(env_auth, "1") != 0 && strcasecmp(env_auth, "true") != 0)) {
+// Répond 401 ou 403 si la requête n'est pas autorisée
+static bool check_access(struct mg_connection *c, struct mg_http_message *hm) {
+  switch (web_check_access(c, hm, auth_token)) {
+  case WEB_ACCESS_OK:
     return true;
-  }
-
-  // 1. Vérifier query param ?token=... (nécessaire pour les navigateurs WebSocket)
-  char token_param[64] = {0};
-  mg_http_get_var(&hm->query, "token", token_param, sizeof(token_param));
-  if (token_param[0] != '\0' && strcmp(token_param, auth_token) == 0) {
-    return true;
-  }
-
-  // 2. Extraire le header Authorization
-  struct mg_str *auth_hdr = mg_http_get_header(hm, "Authorization");
-  if (auth_hdr == NULL) {
+  case WEB_ACCESS_NEED_TOKEN:
+    mg_http_reply(c, 401,
+                  "Content-Type: application/json\r\n"
+                  "Cache-Control: no-store\r\n"
+                  "WWW-Authenticate: Bearer realm=\"BUTT Web API\"\r\n",
+                  "{\"error\": \"Unauthorized\", \"message\": \"Access code "
+                  "required\"}");
+    return false;
+  default:
+    mg_http_reply(c, 403,
+                  "Content-Type: application/json\r\n"
+                  "Cache-Control: no-store\r\n",
+                  "{\"error\": \"Forbidden\", \"message\": \"Host or origin "
+                  "not allowed\"}");
     return false;
   }
-
-  // Format attendu : "Bearer <token>"
-  char bearer[256];
-  if (auth_hdr->len >= sizeof(bearer)) {
-    return false;
-  }
-  memcpy(bearer, auth_hdr->buf, auth_hdr->len);
-  bearer[auth_hdr->len] = '\0';
-
-  char expected[64];
-  snprintf(expected, sizeof(expected), "Bearer %s", auth_token);
-
-  return strcmp(bearer, expected) == 0;
 }
 
 static const char *security_headers =
     "Content-Type: application/json\r\n"
-    "Access-Control-Allow-Origin: *\r\n"
-    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-    "Access-Control-Allow-Headers: Authorization, Content-Type\r\n";
+    "Cache-Control: no-store\r\n"
+    "X-Content-Type-Options: nosniff\r\n";
 
 static void handle_api_status(struct mg_connection *c,
                               struct mg_http_message *hm) {
@@ -1088,37 +1077,21 @@ static void ev_handler(struct mg_connection *c, int ev, void *ev_data) {
   if (ev == MG_EV_HTTP_MSG) {
     struct mg_http_message *hm = (struct mg_http_message *)ev_data;
     if (mg_match(hm->uri, mg_str("/api/status"), NULL)) {
-      if (!check_auth(hm)) {
-        mg_http_reply(c, 401,
-                      "Content-Type: application/json\r\n"
-                      "WWW-Authenticate: Bearer realm=\"BUTT Web API\"\r\n",
-                      "{\"error\": \"Unauthorized\", \"message\": \"Valid "
-                      "Bearer token required\"}");
-        return;
-      }
-      handle_api_status(c, hm);
+      if (check_access(c, hm))
+        handle_api_status(c, hm);
     } else if (mg_match(hm->uri, mg_str("/api/control"), NULL)) {
-      if (!check_auth(hm)) {
-        mg_http_reply(c, 401,
-                      "Content-Type: application/json\r\n"
-                      "WWW-Authenticate: Bearer realm=\"BUTT Web API\"\r\n",
-                      "{\"error\": \"Unauthorized\", \"message\": \"Valid "
-                      "Bearer token required\"}");
-        return;
-      }
-      handle_api_control(c, hm);
+      if (check_access(c, hm))
+        handle_api_control(c, hm);
     } else if (mg_match(hm->uri, mg_str("/ws"), NULL)) {
-      if (!check_auth(hm)) {
-        mg_http_reply(c, 401, "Content-Type: text/plain\r\n",
-                      "Unauthorized: WebSocket upgrade requires valid Bearer "
-                      "token");
-        return;
-      }
-      mg_ws_upgrade(c, hm, NULL);
+      if (check_access(c, hm))
+        mg_ws_upgrade(c, hm, NULL);
     } else {
       // Static files : pas d'auth (HTML/JS/CSS publics)
       struct mg_http_serve_opts opts = {0};
       opts.root_dir = get_web_dist_dir();
+      opts.extra_headers = "Cache-Control: no-cache\r\n"
+                           "X-Frame-Options: DENY\r\n"
+                           "X-Content-Type-Options: nosniff\r\n";
       mg_http_serve_dir(c, hm, &opts);
     }
   }
@@ -1159,8 +1132,8 @@ int web_api_start(int port) {
   if (running)
     return -1;
 
-  // Générer le token au démarrage
-  generate_auth_token();
+  if (!init_auth_token())
+    return -1;
 
   int target_port = port;
   const char *env_port = getenv("BUTT_WEB_PORT");
@@ -1205,21 +1178,25 @@ int web_api_start(int port) {
     return -1;
   }
 
-  const char *env_auth = getenv("BUTT_WEB_AUTH");
-  bool auth_enabled = (env_auth && (strcmp(env_auth, "1") == 0 || strcasecmp(env_auth, "true") == 0));
-
   printf("\n");
   printf("═══════════════════════════════════════════════════════════════\n");
   printf("  BUTT Web API started\n");
   printf("───────────────────────────────────────────────────────────────\n");
   printf("  Address:  %s\n", addr);
   printf("  Web UI:   %s\n", get_web_dist_dir());
-  if (auth_enabled) {
-    printf("  Auth:     Bearer Token ENABLED\n");
-    printf("  Token:    %s\n", auth_token);
-  } else {
-    printf("  Auth:     Standard (Local Web Dashboard ready)\n");
-    printf("            (To enforce token auth: export BUTT_WEB_AUTH=1)\n");
+  // Le code lui-même n'est jamais écrit dans les journaux
+  const char *token_src =
+      auth_token_path[0] ? auth_token_path : "BUTT_WEB_TOKEN";
+  switch (web_auth_mode()) {
+  case WEB_AUTH_NEVER:
+    printf("  Auth:     DISABLED (BUTT_WEB_AUTH=0) - open to the network\n");
+    break;
+  case WEB_AUTH_ALWAYS:
+    printf("  Auth:     access code always required (see %s)\n", token_src);
+    break;
+  default:
+    printf("  Auth:     free on this machine, access code from the network\n");
+    printf("            (see %s)\n", token_src);
   }
   printf("═══════════════════════════════════════════════════════════════\n");
   printf("\n");

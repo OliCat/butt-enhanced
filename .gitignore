@@ -274,7 +274,8 @@ test_fermeture*.sh
 test_pcm*.sdp
 
 # Scripts de développement (sauf build_macos_bundle.sh)
-scripts/
+scripts/*
+!scripts/install_macos_service.sh
 !build_macos_bundle.sh
 
 # Fichiers SDP de test

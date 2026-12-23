@@ -57,6 +57,10 @@ function App() {
     const [aes67Port, setAes67Port] = useState('')
     const [aes67Dirty, setAes67Dirty] = useState(false)
     const [sdpCopied, setSdpCopied] = useState(false)
+    // null = accès accordé ; 'required' = code à saisir ; 'wrong' = code refusé
+    const [authState, setAuthState] = useState(null)
+    const [codeInput, setCodeInput] = useState('')
+    const [authAttempt, setAuthAttempt] = useState(0)
 
     const wsRef = useRef(null)
     const reconnectTimer = useRef(null)
@@ -74,6 +78,8 @@ function App() {
         if (urlToken) {
             try {
                 localStorage.setItem('butt_auth_token', urlToken)
+                // Ne pas laisser le code dans la barre d'adresse et l'historique
+                window.history.replaceState(null, '', window.location.pathname)
             } catch (_) {}
             return urlToken
         }
@@ -101,13 +107,33 @@ function App() {
     useEffect(() => {
         let isMounted = true
 
-        // Immediate initial state hydration
-        fetch('/api/status', { headers: getAuthHeaders() })
-            .then((res) => (res.ok ? res.json() : null))
-            .then((data) => {
-                if (isMounted && data) setStatus(data)
-            })
-            .catch(() => {})
+        // Vérifie l'accès et récupère l'état, puis ouvre le WebSocket : un
+        // WebSocket refusé n'indique jamais au navigateur pourquoi.
+        const connect = () => {
+            const hadCode = getAuthToken() !== ''
+            fetch('/api/status', { headers: getAuthHeaders() })
+                .then(async (res) => {
+                    if (!isMounted) return
+                    if (res.status === 401) {
+                        setConnectedWs(false)
+                        setAuthState(hadCode ? 'wrong' : 'required')
+                        return
+                    }
+                    if (res.status === 403) {
+                        setError("Adresse non autorisée : utilisez l'IP du Mac ou son nom en .local")
+                        return
+                    }
+                    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+                    const data = await res.json()
+                    if (!isMounted) return
+                    setAuthState(null)
+                    setStatus(data)
+                    connectWebSocket()
+                })
+                .catch(() => {
+                    if (isMounted) reconnectTimer.current = setTimeout(connect, 2000)
+                })
+        }
 
         const connectWebSocket = () => {
             const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -146,18 +172,27 @@ function App() {
                 if (!isMounted) return
                 console.log('WebSocket closed, attempting reconnect in 2s...')
                 setConnectedWs(false)
-                reconnectTimer.current = setTimeout(connectWebSocket, 2000)
+                reconnectTimer.current = setTimeout(connect, 2000)
             }
         }
 
-        connectWebSocket()
+        connect()
 
         return () => {
             isMounted = false
             if (reconnectTimer.current) clearTimeout(reconnectTimer.current)
             if (wsRef.current) wsRef.current.close()
         }
-    }, [])
+    }, [authAttempt])
+
+    const submitCode = (event) => {
+        event.preventDefault()
+        try {
+            localStorage.setItem('butt_auth_token', codeInput.trim())
+        } catch (_) {}
+        setCodeInput('')
+        setAuthAttempt((n) => n + 1)
+    }
 
     // Send control command
     const sendCommand = async (command, params = {}) => {
@@ -171,6 +206,10 @@ function App() {
                 }),
                 body: body.toString()
             })
+            if (res.status === 401) {
+                setAuthState('wrong')
+                return
+            }
             const data = await res.json()
             if (data.status !== 'ok') {
                 setError(`Commande ${command} rejetée`)
@@ -187,6 +226,35 @@ function App() {
 
     const isStreaming = status?.streaming || status?.connected
     const isRecording = status?.recording
+
+    if (authState) {
+        return (
+            <main className="login-layout">
+                <form className="login-card" onSubmit={submitCode}>
+                    <h1 className="station-title">Radio Cause Commune</h1>
+                    <label htmlFor="access-code">Code d’accès à la régie</label>
+                    <input
+                        id="access-code"
+                        type="password"
+                        autoComplete="current-password"
+                        autoFocus
+                        value={codeInput}
+                        onChange={(e) => setCodeInput(e.target.value)}
+                        aria-describedby="access-help"
+                    />
+                    {authState === 'wrong' && (
+                        <p className="login-error" role="alert">Ce code n’est pas valide.</p>
+                    )}
+                    <p id="access-help" className="login-help">
+                        Il se trouve sur le Mac de régie, dans le fichier <code>~/.butt_web_token</code>.
+                    </p>
+                    <button className="login-submit" type="submit" disabled={!codeInput.trim()}>
+                        Se connecter
+                    </button>
+                </form>
+            </main>
+        )
+    }
 
     return (
         <div className="dashboard-layout">
