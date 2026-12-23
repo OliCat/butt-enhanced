@@ -135,7 +135,7 @@ void cmd_timer(void *) {
     if (connected == true) {
       button_disconnect_cb(false);
     } else {
-      try_to_connect = 0;
+      cancel_connect_cb(NULL);
     }
     butt_repeat_timeout(0.25, cmd_timer, NULL);
     break;
@@ -296,6 +296,10 @@ void vu_meter_timer(void *) {
   static int no_new_frames_cnt = 0;
   static int call_count = 0;
 
+  if (!snd_is_open()) { // closed by another callback of the same loop turn
+    return;
+  }
+
   call_count++;
   
   // Vérifier l'état du stream PortAudio toutes les 20 fois (1 seconde)
@@ -370,22 +374,10 @@ void vu_meter_timer(void *) {
         last_tp = now_tp;
       }
     }
-    // En mode headless avec timer répétitif, pas besoin de se ré-enregistrer
-    if (!g_headless_mode) {
-      if (g_stop_vu_meter_timer != 1) {
-        butt_repeat_timeout(0.05, vu_meter_timer, NULL);
-      } else {
-        g_vu_meter_timer_is_active = 0;
-      }
+    if (g_stop_vu_meter_timer != 1) {
+      butt_repeat_timeout(0.05, vu_meter_timer, NULL);
     } else {
-      // En mode headless, le timer est répétitif donc il continue automatiquement
-      // Pas besoin de se ré-enregistrer, le timer répétitif le fait automatiquement
-      if (g_stop_vu_meter_timer == 1) {
-        printf("[DEBUG]  VU_TIMER: Arrêt du timer demandé\n");
-        fflush(stdout);
-        g_vu_meter_timer_is_active = 0;
-        // Le timer sera supprimé automatiquement quand il sera marqué comme inactif
-      }
+      g_vu_meter_timer_is_active = 0;
     }
   }
 }

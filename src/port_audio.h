@@ -95,4 +95,20 @@ void snd_reset_streaming_compressor(void);
 void snd_reset_recording_compressor(void);
 int snd_get_dev_num_by_name(char *name);
 
+// Returned by snd_open_streams() when the configured input is not available.
+// BUTT never opens another input instead: it could be anyone's microphone.
+#define SND_ERR_SOURCE_MISSING 2
+
+bool snd_is_open(void);
+bool snd_source_is_missing(void);
+void snd_source_set_missing(bool missing);
+long snd_ms_since_last_audio(void); // -1 if no stream is open
+long snd_ms_since_open(void);       // -1 if no stream is open
+int snd_rescan_devices(void);       // returns 1 if the device list has changed
+
+// Protects what the web server thread reads while the main thread may replace
+// it: device list, names, paths. Never hold it during a blocking call.
+void snd_lock_shared_state(void);
+void snd_unlock_shared_state(void);
+
 #endif

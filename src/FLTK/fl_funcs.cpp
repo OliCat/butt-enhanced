@@ -1,3 +1,4 @@
+#include <stdarg.h>
 // FLTK GUI related functions
 //
 // Copyright 2007-2018 by Daniel Noethen.
@@ -229,7 +230,7 @@ void fill_cfg_widgets(void) {
     free(dev_name);
   }
 
-  fl_g->choice_cfg_dev->value(cfg.audio.dev_num);
+  fl_g->choice_cfg_dev->value(snd_source_is_missing() ? -1 : cfg.audio.dev_num);
   fl_g->choice_cfg_dev2->value(cfg.audio.dev2_num + 1);
 
   fl_g->choice_cfg_act_srv->clear();
@@ -1148,6 +1149,20 @@ void print_lcd(const char *text, int len, int home, int clear) {
   }
 }
 
+// Without a window, nobody could ever close the alert box
+void butt_alert(const char *format, ...) {
+  char msg[1024];
+  va_list args;
+  va_start(args, format);
+  vsnprintf(msg, sizeof(msg), format, args);
+  va_end(args);
+  if (g_headless_mode) {
+    print_info(msg, 1);
+  } else {
+    fl_alert("%s", msg);
+  }
+}
+
 int eval_record_path(int use_previous_index) {
   int ret;
   int has_index_var = 0;
@@ -1170,7 +1185,7 @@ int eval_record_path(int use_previous_index) {
   // record_folder_05_11_2014
   ret = expand_string(&expanded_rec_folder);
   if (ret == 0) {
-    fl_alert(_("Could not create recording folder:\n%s\nPlease make sure the "
+    butt_alert(_("Could not create recording folder:\n%s\nPlease make sure the "
                "folder contains only valid format specifiers."),
              cfg.rec.folder);
     free(expanded_rec_folder);
@@ -1187,7 +1202,7 @@ int eval_record_path(int use_previous_index) {
 
   // Create recording directory if it does not exist yet
   if (util_mkpath(expanded_rec_folder) != 0) {
-    fl_alert(_("Could not create recording folder %s\n"), expanded_rec_folder);
+    butt_alert(_("Could not create recording folder %s\n"), expanded_rec_folder);
     free(expanded_rec_folder);
     return 1;
   }
@@ -1196,7 +1211,7 @@ int eval_record_path(int use_previous_index) {
   expanded_filename = strdup(cfg.rec.filename);
   ret = expand_string(&expanded_filename);
   if (ret == 0) {
-    fl_alert(_("Could not create recording file:\n%s\nPlease make sure the "
+    butt_alert(_("Could not create recording file:\n%s\nPlease make sure the "
                "filename contains only valid format specifiers."),
              cfg.rec.filename);
     free(expanded_filename);
@@ -1245,7 +1260,7 @@ int eval_record_path(int use_previous_index) {
           }
 
           if (i == 0xFFFFFFFF) { // 2^32-1
-            fl_alert(_("Could not find a valid filename"));
+            butt_alert(_("Could not find a valid filename"));
             free(expanded_filename);
             free(expanded_rec_folder);
             return 1;
@@ -1937,7 +1952,7 @@ int exec_midi_command(int command_id, int msg_type, int value) {
         if (connected == true) {
           Fl::awake(disconnect_on_main_thread, &ask);
         } else {
-          try_to_connect = 0;
+          request_connect_cancel();
         }
       }
     } else if (msg_type == MIDI_MSG_TYPE_NOTE_ON) {

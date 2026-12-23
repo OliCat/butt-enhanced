@@ -48,6 +48,7 @@ void deactivate_rec_ui_elements(void);
 void lang_id_to_str(int lang_id, char **lang_str, int mapping_type);
 int lang_str_to_id(char *lang_str);
 int eval_record_path(int use_previous_index);
+void butt_alert(const char *format, ...);
 void read_eq_slider_values(void);
 int get_bitrate_list_for_codec(int codec, int **bitrates);
 void update_stream_bitrate_list(int codec);

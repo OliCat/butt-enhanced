@@ -1038,32 +1038,12 @@ int main(int argc, char *argv[]) {
 
   DEBUG_LOG("Init GUI and audio");
   init_main_gui_and_audio();
-  if ((skip_opening_audio_device == 0) && (snd_open_streams() != 0)) {
-    DEBUG_LOG("Error opening audio stream");
-    DEBUG_LOG("Trying system default audio device");
-    cfg.audio.dev_num = 0;
-    cfg.audio.dev_name = (char *)realloc(
-        cfg.audio.dev_name, strlen(_("Default PCM device (default)")) + 1);
-    strcpy(cfg.audio.dev_name, _("Default PCM device (default)"));
-
-    cfg.audio.dev2_num = -1;
-    cfg.audio.dev2_name =
-        (char *)realloc(cfg.audio.dev2_name, strlen(_("None")) + 1);
-    strcpy(cfg.audio.dev2_name, _("None"));
-
+  if (skip_opening_audio_device == 0) {
+    // Never fall back to another input: keep trying to open the selected one
     if (snd_open_streams() != 0) {
-      if (g_headless_mode)
-        fprintf(stderr, "BUTT: Warning - Could not open audio device.\n");
-      else
-        fl_alert(_("Could not open audio device.\nPlease select your preferred "
-                   "audio device in settings->audio"));
-    } else {
-      if (g_headless_mode)
-        fprintf(stderr, "BUTT: Info - Previously used audio device unavailable, using system default.\n");
-      else
-        fl_alert(_("butt could not open previously used audio device.\nThe "
-                   "system default audio device will be used.\n"));
+      snd_source_set_missing(true);
     }
+    butt_add_timeout(1, source_watch_timer, NULL);
   }
   vu_init();
 

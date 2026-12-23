@@ -48,6 +48,19 @@ void button_mixer_cb(void);
 void button_info_cb(void);
 void button_record_cb(bool ask);
 void button_connect_cb(void);
+
+// Give up connecting or waiting for the audio input. request_connect_cancel()
+// may be called from any thread, cancel_connect_cb() from the main thread only.
+void request_connect_cancel(void);
+void cancel_connect_cb(void *);
+
+// Reopens the audio input when it comes back, and releases the server when it
+// disappears. Streaming and recording then resume by themselves.
+void source_watch_timer(void *);
+bool stream_waits_for_source(void);
+bool record_waits_for_source(void);
+void cancel_record_wait(void);
+
 void button_disconnect_cb(bool ask);
 void button_add_icy_add_cb(void);
 void button_cfg_del_srv_cb(void);

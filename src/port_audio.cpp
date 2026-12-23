@@ -58,6 +58,8 @@
 #include "timer.h"
 #include "headless_event_loop.h"
 #include "timer_abstraction.h"
+#include <atomic>
+#include <time.h>
 
 #define TEST_RESAMPLING 0
 
@@ -126,8 +128,47 @@ pthread_t rec_thread_detached;
 pthread_t stream_thread_detached;
 pthread_t mixer_thread_joinable;
 
-PaStream *stream;
-PaStream *stream2;
+PaStream *stream = NULL;
+PaStream *stream2 = NULL;
+
+static bool streams_are_open = false;
+static std::atomic<bool> source_missing{false};
+static std::atomic<long long> last_audio_ms{0};
+static std::atomic<long long> opened_ms{0};
+static std::atomic<int> stream_threads_running{0};
+static std::atomic<int> rec_threads_running{0};
+static pthread_mutex_t shared_state_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static long long monotonic_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+void snd_lock_shared_state(void) { pthread_mutex_lock(&shared_state_mutex); }
+void snd_unlock_shared_state(void) { pthread_mutex_unlock(&shared_state_mutex); }
+
+bool snd_is_open(void) { return streams_are_open; }
+bool snd_source_is_missing(void) { return source_missing; }
+void snd_source_set_missing(bool missing) { source_missing = missing; }
+
+long snd_ms_since_last_audio(void) {
+  return streams_are_open ? (long)(monotonic_ms() - last_audio_ms) : -1;
+}
+
+long snd_ms_since_open(void) {
+  return streams_are_open ? (long)(monotonic_ms() - opened_ms) : -1;
+}
+
+// Let an encoder thread finish with the ring buffers before they are freed
+static void wait_for_threads(std::atomic<int> &running, const char *name) {
+  for (int i = 0; i < 500 && running > 0; i++) {
+    usleep(10000);
+  }
+  if (running > 0) {
+    printf("BUTT: Warning - %s thread is still running\n", name);
+  }
+}
 
 DSPEffects *streaming_dsp = NULL;
 DSPEffects *recording_dsp = NULL;
@@ -240,6 +281,30 @@ void snd_init_dsp(void) {
   // }
 }
 
+// Index of a saved device, or -1 if it is not there. The saved index is only
+// trusted if it still points to the saved name: indexes shift whenever a
+// device is plugged in or removed. This holds for "remember by ID" too, which
+// then only makes a difference between devices of the same name.
+static int find_saved_device(int saved_num, char *saved_name) {
+  if (saved_name != NULL && saved_num >= 0 && saved_num < cfg.audio.dev_count &&
+      !strcmp(saved_name, cfg.audio.pcm_list[saved_num]->name)) {
+    return saved_num;
+  }
+  return snd_get_dev_num_by_name(saved_name);
+}
+
+static void free_audio_buffers(void) {
+  float **buffers[] = {&pa_pcm_buf, &pa_mixer_buf, &stream_buf, &record_buf,
+                       &srconv_opus_stream.data_out,
+                       &srconv_opus_record.data_out, &srconv_dev2.data_out};
+  for (size_t i = 0; i < sizeof(buffers) / sizeof(buffers[0]); i++) {
+    free(*buffers[i]);
+    *buffers[i] = NULL;
+  }
+  free(encode_buf);
+  encode_buf = NULL;
+}
+
 int snd_open_streams(void) {
   int ret = 0;
   int flag;
@@ -251,20 +316,24 @@ int snd_open_streams(void) {
   PaError pa_err;
   const PaDeviceInfo *pa_dev_info;
 
-  if (cfg.audio.dev_count == 0) {
-    print_info(_("ERROR: no sound device with input channels found"), 1);
-    return 1;
+  if (streams_are_open) {
+    snd_close_streams();
   }
+
+  int source = find_saved_device(cfg.audio.dev_num, cfg.audio.dev_name);
+  if (source < 0 || source >= cfg.audio.dev_count) {
+    if (!source_missing) {
+      snprintf(info_buf, sizeof(info_buf),
+               _("ERROR: audio input not found:\n%s\nWaiting for it..."),
+               cfg.audio.dev_name ? cfg.audio.dev_name : "?");
+      print_info(info_buf, 1);
+    }
+    source_missing = true;
+    return SND_ERR_SOURCE_MISSING;
+  }
+  cfg.audio.dev_num = source;
 
   pa_frames = round((cfg.audio.buffer_ms / 1000.0) * cfg.audio.samplerate);
-
-  if (cfg.audio.dev_remember == REMEMBER_BY_NAME) {
-    cfg.audio.dev_num = snd_get_dev_num_by_name(cfg.audio.dev_name);
-  }
-
-  if (cfg.audio.dev_num == -1) {
-    cfg.audio.dev_num = 0;
-  }
 
   pa_dev_id = cfg.audio.pcm_list[cfg.audio.dev_num]->dev_id;
 
@@ -384,16 +453,18 @@ int snd_open_streams(void) {
     goto cleanup1;
   }
 
-  // Secondary device
+  // Secondary device. If it is not available, go on without it.
+  if (cfg.audio.dev2_num >= 0) {
+    cfg.audio.dev2_num =
+        find_saved_device(cfg.audio.dev2_num, cfg.audio.dev2_name);
+    if (cfg.audio.dev2_num < 0 || cfg.audio.dev2_num >= cfg.audio.dev_count) {
+      cfg.audio.dev2_num = -1;
+      print_info(_("ERROR: secondary audio input not found, disabled"), 1);
+    }
+  }
+
   if (cfg.audio.dev2_num >= 0) {
     int frames_in_dev2;
-    if (cfg.audio.dev_remember == REMEMBER_BY_NAME) {
-      cfg.audio.dev2_num = snd_get_dev_num_by_name(cfg.audio.dev2_name);
-    }
-
-    if (cfg.audio.dev2_num == -1) {
-      cfg.audio.dev2_num = 0;
-    }
 
     pa_dev_id = cfg.audio.pcm_list[cfg.audio.dev2_num]->dev_id;
 
@@ -511,7 +582,21 @@ int snd_open_streams(void) {
     Pa_StartStream(stream2);
   }
 
-  Pa_StartStream(stream);
+  last_audio_ms = opened_ms = monotonic_ms();
+  pa_err = Pa_StartStream(stream);
+  if (pa_err != paNoError) {
+    snprintf(info_buf, sizeof(info_buf), _("error opening sound device: %s"),
+             Pa_GetErrorText(pa_err));
+    print_info(info_buf, 1);
+    ret = 1;
+    if (stream2 != NULL) {
+      Pa_CloseStream(stream2);
+      stream2 = NULL;
+      goto cleanup2;
+    }
+    goto cleanup1;
+  }
+  streams_are_open = true;
 
   // Initialize StereoTool FIRST if enabled
   if (cfg.stereo_tool.enabled_stream || cfg.stereo_tool.enabled_rec) {
@@ -543,26 +628,22 @@ int snd_open_streams(void) {
   // Initialize AES67 after everything else is ready
   snd_init_aes67();
 
+  source_missing = false;
   return 0;
 
 cleanup2:
   free(pa_pcm_buf2);
   free(pa_mixer_buf2);
+  pa_pcm_buf2 = NULL;
+  pa_mixer_buf2 = NULL;
   rb_free(&pa_pcm2_rb);
 
 cleanup1:
-  if (Pa_IsStreamStopped(
-          &stream)) { // Primary stream has been opened but not started yet
-    Pa_CloseStream(&stream);
+  if (stream != NULL) { // Primary stream has been opened but not started yet
+    Pa_CloseStream(stream);
+    stream = NULL;
   }
-  free(pa_pcm_buf);
-  free(pa_mixer_buf);
-  free(stream_buf);
-  free(record_buf);
-  free(encode_buf);
-  free(srconv_opus_stream.data_out);
-  free(srconv_opus_record.data_out);
-  free(srconv_dev2.data_out);
+  free_audio_buffers();
   rb_free(&rec_rb);
   rb_free(&stream_rb);
   rb_free(&pa_pcm_rb);
@@ -575,6 +656,8 @@ int snd_callback(const void *input, void *output, unsigned long frameCount,
                  const PaStreamCallbackTimeInfo *timeInfo,
                  PaStreamCallbackFlags statusFlags, void *userData) {
   float *pcm_input = (float *)input;
+
+  last_audio_ms = monotonic_ms();
 
   if (cfg.audio.channel == 1) { // User has selected mono
     for (uint32_t i = 0; i < frameCount; i++) {
@@ -759,15 +842,18 @@ int snd_callback2(const void *input, void *output, unsigned long frameCount,
 }
 
 void snd_start_streaming_thread(void) {
+  wait_for_threads(stream_threads_running, "streaming");
   atom_cond_init(&stream_cond);
 
   kbytes_sent = 0;
   streaming = 1;
+  stream_threads_running++;
   if (pthread_create(&stream_thread_detached, NULL, snd_stream_thread, NULL) !=
       0) {
     print_info(
         "Fatal error: Could not launch streaming thread. Please restart BUTT",
         1);
+    stream_threads_running--;
     streaming = 0;
     return;
   }
@@ -1191,6 +1277,7 @@ void *snd_stream_thread(void *data) {
   // it
   pthread_detach(pthread_self());
 
+  stream_threads_running--;
   return NULL;
 }
 
@@ -1199,22 +1286,24 @@ void snd_stop_streaming_thread(void) {
   streaming = 0;
 
   atom_cond_signal(&stream_cond);
-  atom_cond_destroy(&stream_cond);
 
   print_info(_("disconnected\n"), 0);
 }
 
 void snd_start_recording_thread(void) {
+  wait_for_threads(rec_threads_running, "recording");
   next_file = 0;
   kbytes_written = 0;
   recording = 1;
 
   atom_cond_init(&rec_cond);
 
+  rec_threads_running++;
   if (pthread_create(&rec_thread_detached, NULL, snd_rec_thread, NULL) != 0) {
     print_info(
         "Fatal error: Could not launch recording thread. Please restart BUTT",
         1);
+    rec_threads_running--;
     recording = 0;
     return;
   }
@@ -1227,7 +1316,6 @@ void snd_stop_recording_thread(void) {
   recording = 0;
 
   atom_cond_signal(&rec_cond);
-  atom_cond_destroy(&rec_cond);
 
   print_info(_("recording stopped"), 0);
 }
@@ -1476,6 +1564,7 @@ void *snd_rec_thread(void *data) {
   // it
   pthread_detach(pthread_self());
 
+  rec_threads_running--;
   return NULL;
 }
 
@@ -1622,7 +1711,7 @@ void update_vu_buffers_post_stereotool(float *stream_buffer,
 }
 
 void snd_free_device_list(snd_dev_t **dev_list, int dev_count) {
-  if (dev_count == 0) {
+  if (dev_list == NULL) {
     return;
   }
 
@@ -1858,92 +1947,137 @@ int snd_get_number_of_channels(int id) {
 }
 
 int snd_get_dev_num_by_name(char *name) {
-  if (name != NULL) {
-    for (int i = 0; i < cfg.audio.dev_count; i++) {
-      if (!strcmp(name, cfg.audio.pcm_list[i]->name)) {
-        return i;
-      }
+  if (name == NULL) {
+    return -1;
+  }
+  for (int i = 0; i < cfg.audio.dev_count; i++) {
+    if (!strcmp(name, cfg.audio.pcm_list[i]->name)) {
+      return i;
     }
+  }
+
+  // Real devices are named "device [host api]". A name without brackets is the
+  // system default entry, which is translated: it may have been saved in
+  // another language.
+  if (strchr(name, '[') == NULL && cfg.audio.dev_count > 0 &&
+      strchr(cfg.audio.pcm_list[0]->name, '[') == NULL) {
+    return 0;
   }
 
   return -1; // Device not found
 }
 
-void snd_close_streams(void) {
-  printf("BUTT: Début cleanup streams audio...\n");
-  int stream_is_active = Pa_IsStreamActive(stream);
-  int stream2_is_active = Pa_IsStreamActive(stream2);
+// PortAudio only sees new devices after a restart. No stream may be open.
+int snd_rescan_devices(void) {
+  snd_dev_t **old_list = cfg.audio.pcm_list;
+  snd_dev_t **new_list;
+  int old_count = cfg.audio.dev_count;
+  int new_count = 0;
+  int changed;
 
-  if (stream2_is_active == 1) {
+  if (streams_are_open) {
+    return 0;
+  }
+
+  Pa_Terminate();
+  if (snd_init() != 0) {
+    return 0;
+  }
+  new_list = snd_get_devices(&new_count);
+
+  changed = (new_count != old_count);
+  for (int i = 0; !changed && i < new_count; i++) {
+    changed = strcmp(old_list[i]->name, new_list[i]->name) != 0;
+  }
+
+  snd_lock_shared_state();
+  cfg.audio.pcm_list = new_list;
+  cfg.audio.dev_count = new_count;
+  if (cfg.audio.dev_num < 0 || cfg.audio.dev_num >= new_count) {
+    cfg.audio.dev_num = 0; // stays a valid index, see snd_source_is_missing()
+  }
+  if (cfg.audio.dev2_num >= new_count) {
+    cfg.audio.dev2_num = 0;
+  }
+  snd_unlock_shared_state();
+
+  snd_free_device_list(old_list, old_count);
+  return changed;
+}
+
+void snd_close_streams(void) {
+  if (!streams_are_open) {
+    return;
+  }
+  printf("BUTT: Début cleanup streams audio...\n");
+
+  // 1. Stop everything that uses the outputs and the buffers: no new audio...
+  if (stream2 != NULL) {
     Pa_AbortStream(stream2);
     Pa_CloseStream(stream2);
+    stream2 = NULL;
+  }
+  Pa_AbortStream(stream);
+  Pa_CloseStream(stream);
+  stream = NULL;
+  streams_are_open = false;
+  printf("BUTT: Stream principal arrêté\n");
+
+  // ...no more mixing...
+  snd_stop_mixer_thread();
+
+  // ...and no more encoding, if streaming or recording has just been stopped
+  if (!connected) {
+    wait_for_threads(stream_threads_running, "streaming");
+  }
+  if (!recording) {
+    wait_for_threads(rec_threads_running, "recording");
   }
 
-  if (stream_is_active == 1) {
-    // 1. Cleanup AES67 et Core Audio AVANT la fermeture des streams
-    printf("BUTT: Cleanup AES67 et Core Audio...\n");
-
-    // Cleanup AES67 output
-    aes67_output_t *aes67_output = aes67_output_get_global_instance();
-    if (aes67_output) {
-      aes67_output_cleanup(aes67_output);
-    }
+  // 2. Only now release the outputs
+  aes67_output_t *aes67_output = aes67_output_get_global_instance();
+  if (aes67_output && aes67_output->initialized) {
+    aes67_output_cleanup(aes67_output);
     printf("BUTT: AES67 nettoyé\n");
-
-    // Cleanup BlackHole output
+  }
 #ifdef __APPLE__
-    if (blackhole_initialized) {
-      blackhole_output.close();
-      blackhole_initialized = false;
-      printf("BUTT: BlackHole nettoyé\n");
-    }
+  if (blackhole_initialized) {
+    blackhole_output.close();
+    blackhole_initialized = false;
+    printf("BUTT: BlackHole nettoyé\n");
+  }
 #endif
-
-    // 2. Cleanup StereoTool (sécurisé)
+  if (stereo_tool_is_available()) {
     stereo_tool_cleanup();
     printf("BUTT: StereoTool nettoyé\n");
-
-    // 3. Arrêter les streams PortAudio
-    snd_stop_mixer_thread();
-    Pa_AbortStream(stream);
-    printf("BUTT: Stream principal arrêté\n");
-    Pa_CloseStream(stream);
-
-    // 4. Nettoyer les timers VU sans boucle bloquante
-    g_stop_vu_meter_timer = 1;
-    butt_remove_timeout(vu_meter_timer);
-    g_vu_meter_timer_is_active = 0;
-    g_stop_vu_meter_timer = 0;
-    snd_update_vu(1);
-
-    // 5. Libérer les buffers audio
-    free(pa_pcm_buf);
-    free(pa_mixer_buf);
-    free(encode_buf);
-    free(stream_buf);
-    free(record_buf);
-    free(srconv_opus_stream.data_out);
-    free(srconv_opus_record.data_out);
-    free(srconv_dev2.data_out);
-    if (vu_stream_buf_post) {
-      free(vu_stream_buf_post);
-      vu_stream_buf_post = NULL;
-    }
-    if (vu_record_buf_post) {
-      free(vu_record_buf_post);
-      vu_record_buf_post = NULL;
-    }
-    vu_buf_size = 0;
-
-    rb_free(&pa_pcm_rb);
-    rb_free(&rec_rb);
-    rb_free(&stream_rb);
-    printf("BUTT: Buffers audio libérés\n");
   }
 
-  if (stream2_is_active == 1) {
+  // 3. VU meter
+  g_stop_vu_meter_timer = 1;
+  butt_remove_timeout(vu_meter_timer);
+  g_vu_meter_timer_is_active = 0;
+  g_stop_vu_meter_timer = 0;
+  snd_update_vu(1);
+  silence_detected = false;
+  signal_detected = false;
+
+  // 4. Buffers
+  free_audio_buffers();
+  free(vu_stream_buf_post);
+  free(vu_record_buf_post);
+  vu_stream_buf_post = NULL;
+  vu_record_buf_post = NULL;
+  vu_buf_size = 0;
+
+  rb_free(&pa_pcm_rb);
+  rb_free(&rec_rb);
+  rb_free(&stream_rb);
+
+  if (pa_pcm_buf2 != NULL) {
     free(pa_pcm_buf2);
     free(pa_mixer_buf2);
+    pa_pcm_buf2 = NULL;
+    pa_mixer_buf2 = NULL;
     rb_free(&pa_pcm2_rb);
   }
   printf("BUTT: Cleanup streams terminé\n");

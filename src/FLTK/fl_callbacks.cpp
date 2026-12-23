@@ -1,3 +1,6 @@
+#include <atomic>
+#include <signal.h>
+#include "timer_abstraction.h"
 // FLTK callback functions for butt
 //
 // Copyright 2007-2018 by Daniel Noethen.
@@ -80,6 +83,23 @@ pthread_t pt_connect_detached;
 
 ATOM_NEW_INT(is_updating_song, 0);
 
+extern atom_int_t g_is_reconnecting;
+extern volatile sig_atomic_t g_shutdown_requested;
+
+#define SOURCE_TIMEOUT_MS 3000 // no audio for that long: the input is gone
+#define SOURCE_SETTLE_MS 1500  // audio for that long: the input is really back
+#define SOURCE_RETRY_SEC 3
+
+static std::atomic<bool> connect_thread_running{false};
+static std::atomic<bool> connect_canceled{false};
+static std::atomic<bool> resume_stream{false};
+static std::atomic<bool> resume_record{false};
+static bool resuming_record = false;
+
+bool stream_waits_for_source(void) { return resume_stream; }
+bool record_waits_for_source(void) { return resume_record; }
+void cancel_record_wait(void) { resume_record = false; }
+
 int ask_user = 0;
 void *connect_thread(void *data)
 {
@@ -99,9 +119,19 @@ void *connect_thread(void *data)
     }
 
     // try to connect as long as xc_connect returns non-zero and try_to_connect == 1
-    while (((ret = xc_connect()) != IC_OK) && (try_to_connect == 1)) { // xc_connect returns 0 when connected
+    while (try_to_connect == 1) {
+        ret = xc_connect(); // returns IC_OK when connected
+        if (ret == IC_OK || try_to_connect == 0) {
+            break;
+        }
+
         // Stop connecting in case of a fatal error
         if (ret == IC_ABORT) {
+            try_to_connect = 0;
+            break;
+        }
+        if (ret == IC_ASK && g_headless_mode) {
+            print_info(_("ERROR: Unknown TLS certificate. Start butt with its window once to check it."), 1);
             try_to_connect = 0;
             break;
         }
@@ -139,7 +169,138 @@ void *connect_thread(void *data)
     // Detach thread (free ressources) because no one will call pthread_join() on it
     pthread_detach(pthread_self());
 
+    connect_thread_running = false;
     return NULL;
+}
+
+// Close the connection to the server, whatever its type
+static void close_server_connection(void)
+{
+    if (cfg.srv[cfg.selected_srv]->type == ICECAST) {
+        ic_disconnect();
+    }
+#ifdef HAVE_LIBDATACHANNEL
+    else if (cfg.srv[cfg.selected_srv]->type == WEBRTC) {
+        webrtc_disconnect();
+    }
+#endif
+    else {
+        sc_disconnect();
+    }
+}
+
+void request_connect_cancel(void)
+{
+    resume_stream = false;
+    connect_canceled = true;
+    try_to_connect = 0;
+}
+
+void cancel_connect_cb(void *)
+{
+    request_connect_cancel();
+    if (connected) { // the connection was established in the meantime
+        button_disconnect_cb(false);
+        return;
+    }
+    butt_remove_timeout(is_connected_timer);
+    butt_remove_timeout(reconnect_timer);
+    atom_set_int(&g_is_reconnecting, 0);
+    if (streaming) {
+        snd_stop_streaming_thread();
+    }
+}
+
+static void refresh_device_choices(void)
+{
+    if (g_headless_mode) {
+        return;
+    }
+    fl_g->choice_cfg_dev->clear();
+    fl_g->choice_cfg_dev2->clear();
+    fl_g->choice_cfg_dev->textsize(14);
+    fl_g->choice_cfg_dev2->textsize(14);
+
+    fl_g->choice_cfg_dev2->add(_("None"));
+    for (int i = 0; i < cfg.audio.dev_count; i++) {
+        unsigned long dev_name_len = strlen(cfg.audio.pcm_list[i]->name) + 10;
+        char *dev_name = (char *)malloc(dev_name_len);
+
+        snprintf(dev_name, dev_name_len, "%d: %s", i, cfg.audio.pcm_list[i]->name);
+        fl_g->choice_cfg_dev->add(dev_name);
+        fl_g->choice_cfg_dev2->add(dev_name);
+        free(dev_name);
+    }
+    fl_g->choice_cfg_dev->value(snd_source_is_missing() ? -1 : cfg.audio.dev_num);
+    fl_g->choice_cfg_dev2->value(cfg.audio.dev2_num + 1);
+}
+
+static bool source_is_gone(void)
+{
+    return snd_is_open() && snd_ms_since_last_audio() > SOURCE_TIMEOUT_MS;
+}
+
+static void source_lost(void)
+{
+    char info_buf[512];
+    bool want_stream = connected || resume_stream || atom_get_int(&g_is_reconnecting);
+    bool want_record = recording || resume_record;
+
+    snprintf(info_buf, sizeof(info_buf), _("ERROR: audio input lost:\n%s\nWaiting for it..."), cfg.audio.dev_name ? cfg.audio.dev_name : "?");
+    print_info(info_buf, 1);
+
+    if (recording) {
+        stop_recording(false);
+    }
+    if (want_stream) {
+        // Let the server switch to its fallback instead of sending silence
+        button_disconnect_cb(false);
+    }
+    snd_source_set_missing(true);
+    snd_close_streams();
+
+    resume_stream = want_stream;
+    resume_record = want_record;
+}
+
+void source_watch_timer(void *)
+{
+    static int retry = 0;
+
+    if (source_is_gone()) {
+        source_lost();
+        retry = 0;
+    }
+    else if (snd_source_is_missing()) {
+        if (++retry >= SOURCE_RETRY_SEC) {
+            retry = 0;
+            int changed = snd_rescan_devices();
+            if (snd_open_streams() == 0) {
+                print_info(_("Audio input is back"), 0);
+                changed = 1;
+            }
+            if (changed) {
+                refresh_device_choices();
+            }
+        }
+    }
+    else if (snd_is_open() && snd_ms_since_open() > SOURCE_SETTLE_MS) {
+        if (resume_record) {
+            resume_record = false;
+            if (!recording) {
+                resuming_record = true;
+                button_record_cb(false);
+                resuming_record = false;
+            }
+        }
+        if (resume_stream) {
+            resume_stream = false;
+            button_connect_cb();
+        }
+    }
+
+    // Last: button_connect_cb() may run the event loop
+    butt_repeat_timeout(1, source_watch_timer, NULL);
 }
 
 // Print "Connecting..." on the LCD as long as we are trying to connect
@@ -188,6 +349,14 @@ void button_connect_cb(void)
 
     if (connected || try_to_connect) {
         goto not_connected;
+    }
+
+    if (snd_source_is_missing()) {
+        if (!resume_stream) {
+            print_info(_("Will connect as soon as the audio input is available"), 0);
+        }
+        resume_stream = true;
+        return;
     }
 
     if (cfg.main.num_of_srv < 1) {
@@ -245,15 +414,27 @@ void button_connect_cb(void)
     // Clear libsamplerate state
     snd_reset_samplerate_conv(SND_STREAM);
 
+    connect_canceled = false;
+    connect_thread_running = true;
     try_to_connect = 1;
     if (pthread_create(&pt_connect_detached, NULL, connect_thread, NULL) != 0) {
+        connect_thread_running = false;
         print_info("Fatal error: Could not launch connect thread. Please restart BUTT", 1);
         try_to_connect = 0;
         goto not_connected;
     }
     Fl::add_timeout(0, &print_connecting_timeout);
 
-    while (try_to_connect) {
+    // Also wait for a canceled attempt to end, so that it can't connect later on
+    while (try_to_connect || connect_thread_running) {
+        if (g_shutdown_requested) {
+            request_connect_cancel();
+        }
+        else if (!connect_canceled && source_is_gone()) {
+            request_connect_cancel();
+            resume_stream = true; // source_watch_timer() takes over
+        }
+
         if (ask_user == 1) {
             ask_user_ask();
             ask_user = 0;
@@ -261,6 +442,11 @@ void button_connect_cb(void)
 
         usleep(10000); // 10 ms
         Fl::wait(0);   // update gui and parse user events
+    }
+
+    if (connected && connect_canceled) {
+        connected = 0;
+        close_server_connection();
     }
 
     if (!connected) {
@@ -354,7 +540,7 @@ void button_connect_cb(void)
 
     static int called_from_connect_cb = 1;
     if (!cfg.main.song_update && !cfg.main.app_update) {
-        Fl::add_timeout(cfg.main.song_delay, &update_song, &called_from_connect_cb);
+        butt_add_timeout(cfg.main.song_delay, update_song, &called_from_connect_cb);
     }
 
     deactivate_stream_ui_elements();
@@ -367,28 +553,28 @@ void button_connect_cb(void)
     Fl::remove_timeout(&display_info_timer);
     Fl::add_timeout(0.1, &display_info_timer, &reset);
 
-    Fl::remove_timeout(&is_connected_timer);
-    Fl::add_timeout(0.5, &is_connected_timer);
+    butt_remove_timeout(is_connected_timer);
+    butt_add_timeout(0.5, is_connected_timer, NULL);
 
     if (cfg.main.song_update_url_active) {
-        Fl::remove_timeout(&song_url_timer);
-        Fl::add_timeout(cfg.main.song_update_url_interval, &song_url_timer);
+        butt_remove_timeout(song_url_timer);
+        butt_add_timeout(cfg.main.song_update_url_interval, song_url_timer, NULL);
     }
 
     if (cfg.gui.show_listeners) {
-        Fl::remove_timeout(&request_listener_count_timer);
-        Fl::add_timeout(0.5, &request_listener_count_timer, &reset);
+        butt_remove_timeout(request_listener_count_timer);
+        butt_add_timeout(0.5, request_listener_count_timer, &reset);
     }
 
     if (cfg.main.song_update) {
-        Fl::remove_timeout(&songfile_timer);
-        Fl::add_timeout(0.5, &songfile_timer, &reset);
+        butt_remove_timeout(songfile_timer);
+        butt_add_timeout(0.5, songfile_timer, &reset);
     }
 
     if (cfg.main.app_update) {
         current_track_app = getCurrentTrackFunctionFromId(cfg.main.app_update_service);
-        Fl::remove_timeout(&app_timer);
-        Fl::add_timeout(0.5, &app_timer, &reset);
+        butt_remove_timeout(app_timer);
+        butt_add_timeout(0.5, app_timer, &reset);
     }
 
     reset_stream_silence_detection_timer();
@@ -909,7 +1095,8 @@ void button_disconnect_cb(bool ask)
     }
 
     // We are not trying to connect anymore
-    try_to_connect = 0;
+    request_connect_cancel();
+    atom_set_int(&g_is_reconnecting, 0);
     disconnect = 1;
 
     reset_stream_signal_detection_timer();
@@ -923,27 +1110,17 @@ void button_disconnect_cb(bool ask)
         display_info = REC_TIME;
     }
 
-    Fl::remove_timeout(&songfile_timer);
-    Fl::remove_timeout(&app_timer);
-    Fl::remove_timeout(&is_connected_timer);
-    Fl::remove_timeout(&reconnect_timer);
-    Fl::remove_timeout(&song_url_timer);
+    butt_remove_timeout(songfile_timer);
+    butt_remove_timeout(app_timer);
+    butt_remove_timeout(is_connected_timer);
+    butt_remove_timeout(reconnect_timer);
+    butt_remove_timeout(song_url_timer);
 
     if (connected) {
-        Fl::remove_timeout(&stream_silence_timer);
+        butt_remove_timeout(stream_silence_timer);
         snd_stop_streaming_thread();
 
-        if (cfg.srv[cfg.selected_srv]->type == ICECAST) {
-            ic_disconnect();
-        }
-#ifdef HAVE_LIBDATACHANNEL
-        else if (cfg.srv[cfg.selected_srv]->type == WEBRTC) {
-            webrtc_disconnect();
-        }
-#endif
-        else {
-            sc_disconnect();
-        }
+        close_server_connection();
 
         if (strlen(cfg.gui.window_title) == 0) {
             fl_g->window_main->label(PACKAGE_STRING);
@@ -964,6 +1141,8 @@ void button_disconnect_cb(bool ask)
 
 bool stop_recording(bool ask)
 {
+    resume_record = false;
+
     if (!recording) {
         return false;
     }
@@ -975,7 +1154,7 @@ bool stop_recording(bool ask)
             return false;
     }
 
-    Fl::remove_timeout(&record_silence_timer);
+    butt_remove_timeout(record_silence_timer);
     snd_stop_recording_thread();
 
     activate_rec_ui_elements();
@@ -1008,8 +1187,14 @@ void button_record_cb(bool ask)
         return;
     }
 
+    if (snd_source_is_missing()) {
+        resume_record = true;
+        print_info(_("Will record as soon as the audio input is available"), 0);
+        return;
+    }
+
     if (strlen(cfg.rec.filename) == 0) {
-        fl_alert(_("No recording filename specified"));
+        butt_alert(_("No recording filename specified"));
         goto not_recording;
     }
 
@@ -1032,12 +1217,15 @@ void button_record_cb(bool ask)
             strcpy(mode, "ab");
         }
     }
+    else if (resuming_record && !cfg.rec.overwrite_files && fl_access(cfg.rec.path, F_OK) == 0) {
+        strcpy(mode, "ab"); // never erase what was recorded before the input was lost
+    }
     else { // selected file doesn't exist yet
         strcpy(mode, "wb+");
     }
 
     if ((cfg.rec.fd = fl_fopen(cfg.rec.path, mode)) == NULL) {
-        fl_alert(_("Could not open:\n%s"), cfg.rec.path);
+        butt_alert(_("Could not open:\n%s"), cfg.rec.path);
         goto not_recording;
     }
 
@@ -1063,7 +1251,7 @@ void button_record_cb(bool ask)
     }
 
     reset_record_silence_detection_timer();
-    Fl::remove_timeout(&record_signal_timer);
+    butt_remove_timeout(record_signal_timer);
 
     if (!connected) {
         display_info = REC_TIME;
@@ -2707,8 +2895,10 @@ void choice_cfg_dev_cb(void)
     }
 
     // save current device name to config struct
-    cfg.audio.dev_name = (char *)realloc(cfg.audio.dev_name, strlen(cfg.audio.pcm_list[new_dev_num]->name) + 1);
-    strcpy(cfg.audio.dev_name, cfg.audio.pcm_list[new_dev_num]->name);
+    char *prev_dev_name = cfg.audio.dev_name;
+    snd_lock_shared_state();
+    cfg.audio.dev_name = strdup(cfg.audio.pcm_list[new_dev_num]->name);
+    snd_unlock_shared_state();
 
     // In case the previous selected audio device had only 1 input channel but the new selected audio device has more than 1,
     // select channel 1 and 2 by default for the new device instead of 1 and 1 to prevent that the user unintentionally streams the
@@ -2724,15 +2914,21 @@ void choice_cfg_dev_cb(void)
         fl_alert(_("butt could not open selected audio device.\nPlease try another device.\n"));
 
         // Fall back to previous selected primary device
-        fl_g->choice_cfg_dev2->value(prev_dev_num);
+        snd_lock_shared_state();
         cfg.audio.dev_num = prev_dev_num;
-        cfg.audio.dev_name = (char *)realloc(cfg.audio.dev_name, strlen(fl_g->choice_cfg_dev->text()) + 1);
-        strcpy(cfg.audio.dev_name, fl_g->choice_cfg_dev->text());
+        free(cfg.audio.dev_name);
+        cfg.audio.dev_name = prev_dev_name;
+        prev_dev_name = NULL;
+        snd_unlock_shared_state();
         update_samplerates_list();
         if (snd_reopen_streams() != 0) {
+            snd_source_set_missing(true); // source_watch_timer() will retry
+            fl_g->choice_cfg_dev->value(-1);
             return;
         }
+        fl_g->choice_cfg_dev->value(cfg.audio.dev_num);
     }
+    free(prev_dev_name);
 
     update_channel_lists();
 
@@ -2802,51 +2998,10 @@ void button_cfg_rescan_devices_cb(void)
     fl_g->button_cfg_rescan_devices->deactivate();
     Fl::check(); // Force UI update
 
-    int dev_count;
-    char *current_device = strdup(cfg.audio.pcm_list[cfg.audio.dev_num]->name);
-    char *current_device2 = NULL;
-    if (cfg.audio.dev2_num >= 0) {
-        current_device2 = strdup(cfg.audio.pcm_list[cfg.audio.dev2_num]->name);
-    }
-
     snd_close_streams();
-
-    // Portaudio must be terminated and initialized again to detect new/missing devices
-    snd_close_portaudio();
-    snd_free_device_list(cfg.audio.pcm_list, cfg.audio.dev_count);
-    snd_init();
-
-    cfg.audio.pcm_list = snd_get_devices(&dev_count);
-    cfg.audio.dev_count = dev_count;
-
-    fl_g->choice_cfg_dev->clear();
-    fl_g->choice_cfg_dev2->clear();
-    fl_g->choice_cfg_dev->textsize(14);
-    fl_g->choice_cfg_dev2->textsize(14);
-
-    fl_g->choice_cfg_dev2->add(_("None"));
-    for (int i = 0; i < cfg.audio.dev_count; i++) {
-        unsigned long dev_name_len = strlen(cfg.audio.pcm_list[i]->name) + 10;
-        char *dev_name = (char *)malloc(dev_name_len);
-
-        snprintf(dev_name, dev_name_len, "%d: %s", i, cfg.audio.pcm_list[i]->name);
-        fl_g->choice_cfg_dev->add(dev_name);
-        fl_g->choice_cfg_dev2->add(dev_name);
-        free(dev_name);
-    }
-
-    cfg.audio.dev_num = snd_get_dev_num_by_name(current_device);
-    free(current_device);
-
-    if (current_device2 != NULL) {
-        cfg.audio.dev2_num = snd_get_dev_num_by_name(current_device2);
-        free(current_device2);
-    }
-
+    snd_rescan_devices();
     snd_open_streams();
-
-    fl_g->choice_cfg_dev->value(cfg.audio.dev_num);
-    fl_g->choice_cfg_dev2->value(cfg.audio.dev2_num + 1);
+    refresh_device_choices();
     fl_g->choice_cfg_dev->take_focus();
 
     fl_g->choice_cfg_dev->activate();

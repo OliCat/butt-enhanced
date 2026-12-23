@@ -125,10 +125,12 @@ static void switch_audio_device_on_main_thread(void *userdata) {
   int idx = (int)(intptr_t)userdata;
   if (cfg.audio.pcm_list && idx >= 0 && idx < cfg.audio.dev_count &&
       cfg.audio.pcm_list[idx]) {
+    snd_lock_shared_state();
     cfg.audio.dev_num = idx;
     if (cfg.audio.dev_name)
       free(cfg.audio.dev_name);
     cfg.audio.dev_name = strdup(cfg.audio.pcm_list[idx]->name);
+    snd_unlock_shared_state();
     if (cfg.audio.pcm_list[idx]->num_of_channels > 1 &&
         cfg.audio.left_ch == 1 && cfg.audio.right_ch == 1) {
       cfg.audio.left_ch = 1;
@@ -137,7 +139,8 @@ static void switch_audio_device_on_main_thread(void *userdata) {
     if (!g_headless_mode) {
       update_samplerates_list();
     }
-    snd_reopen_streams();
+    if (snd_reopen_streams() != 0)
+      snd_source_set_missing(true); // source_watch_timer() will retry
     if (!g_headless_mode && fl_g) {
       if (fl_g->choice_cfg_dev) {
         fl_g->choice_cfg_dev->value(idx);
@@ -153,11 +156,13 @@ static void switch_server_on_main_thread(void *userdata) {
   if (idx >= 0 && idx < cfg.main.num_of_srv) {
     cfg.selected_srv = idx;
     if (cfg.srv && cfg.srv[idx] && cfg.srv[idx]->name) {
+      snd_lock_shared_state();
       cfg.main.srv =
           (char *)realloc(cfg.main.srv, strlen(cfg.srv[idx]->name) + 1);
       if (cfg.main.srv) {
         strcpy(cfg.main.srv, cfg.srv[idx]->name);
       }
+      snd_unlock_shared_state();
     }
     if (!g_headless_mode && fl_g && fl_g->choice_cfg_act_srv) {
       fl_g->choice_cfg_act_srv->value(idx);
@@ -262,8 +267,10 @@ static void load_st_preset_on_main_thread(void *userdata) {
                              : &cfg.stereo_tool.preset_file_rec;
   stereo_tool_t *st = c->is_stream ? &st_stream : &st_record;
 
+  snd_lock_shared_state();
   free(*slot);
   *slot = c->path; // ownership transferred
+  snd_unlock_shared_state();
   if (st->instance && *slot && strlen(*slot) > 0)
     stereo_tool_load_preset(st, *slot);
 
@@ -293,9 +300,11 @@ static void set_aes67_config_on_main_thread(void *userdata) {
   if (!c)
     return;
 
+  snd_lock_shared_state();
   if (cfg.aes67.ip)
     free(cfg.aes67.ip);
   cfg.aes67.ip = strdup(c->ip);
+  snd_unlock_shared_state();
   cfg.aes67.port = c->port;
 
   aes67_output_t *aes = aes67_output_get_global_instance();
@@ -451,7 +460,21 @@ static void populate_presets_array(cJSON *arr) {
   }
 }
 
+static void cancel_wait_on_main_thread(void *userdata) {
+  (void)userdata;
+  cancel_connect_cb(NULL);
+}
+
+static char *build_status_json(void);
+
 static char *get_status_json(void) {
+  snd_lock_shared_state();
+  char *json = build_status_json();
+  snd_unlock_shared_state();
+  return json;
+}
+
+static char *build_status_json(void) {
   cJSON *root = cJSON_CreateObject();
   cJSON_AddBoolToObject(root, "streaming", streaming);
   cJSON_AddBoolToObject(root, "connected", connected);
@@ -621,7 +644,12 @@ static char *get_status_json(void) {
 
   // Audio Device Info & Available Devices
   cJSON *audio_obj = cJSON_AddObjectToObject(root, "audio");
-  cJSON_AddNumberToObject(audio_obj, "selected_index", cfg.audio.dev_num);
+  bool source_missing = snd_source_is_missing();
+  cJSON_AddNumberToObject(audio_obj, "selected_index",
+                          source_missing ? -1 : cfg.audio.dev_num);
+  cJSON_AddBoolToObject(audio_obj, "source_missing", source_missing);
+  cJSON_AddBoolToObject(audio_obj, "stream_waiting", stream_waits_for_source());
+  cJSON_AddBoolToObject(audio_obj, "record_waiting", record_waits_for_source());
   cJSON_AddStringToObject(
       audio_obj, "device_name",
       cfg.audio.dev_name ? cfg.audio.dev_name : "Default Input");
@@ -801,6 +829,10 @@ static void handle_api_control(struct mg_connection *c,
         headless_inject_command(disconnect_on_main_thread, &ask_false);
       else
         Fl::awake(disconnect_on_main_thread, &ask_false);
+    } else {
+      // At once: the main thread may be busy trying to connect
+      request_connect_cancel();
+      dispatch_to_main_thread(cancel_wait_on_main_thread, NULL);
     }
   } else if (strcmp(cmd, "start_recording") == 0) {
     if (!recording) {
@@ -815,8 +847,15 @@ static void handle_api_control(struct mg_connection *c,
         headless_inject_command(stop_record_on_main_thread, &ask_false);
       else
         Fl::awake(stop_record_on_main_thread, &ask_false);
+    } else {
+      cancel_record_wait();
     }
   } else if (strcmp(cmd, "emergency_stop") == 0) {
+    cancel_record_wait();
+    if (!connected) {
+      request_connect_cancel();
+      dispatch_to_main_thread(cancel_wait_on_main_thread, NULL);
+    }
     if (connected) {
       if (g_headless_mode)
         headless_inject_command(disconnect_on_main_thread, &ask_false);

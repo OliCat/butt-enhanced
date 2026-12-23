@@ -43,8 +43,8 @@ void butt_repeat_timeout(double seconds, void (*callback)(void *),
       headless_remove_timeout(old_timer_id);
     }
     
-    // Add a repeating timeout
-    int id = headless_add_repeating_timeout(seconds, (timer_callback_t)callback, userdata);
+    // Like Fl::repeat_timeout(): fires once, the callback re-arms itself
+    int id = headless_add_timeout(seconds, (timer_callback_t)callback, userdata);
     
     {
       std::lock_guard<std::mutex> lock(g_timer_map_mutex);

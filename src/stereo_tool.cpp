@@ -262,6 +262,7 @@ int stereo_tool_create_instance(stereo_tool_t *st, const char *license_key, int 
     if (!st->instance) {
         print_info("StereoTool: Failed to create instance", 0);
         st->status = STEREO_TOOL_ERROR;
+        pthread_mutex_unlock(&st->mutex);
         return -1;
     }
     

@@ -224,8 +224,13 @@ function App() {
         }
     }
 
-    const isStreaming = status?.streaming || status?.connected
+    const isStreaming = status?.connected // « streaming » reste vrai pendant une reconnexion
     const isRecording = status?.recording
+    const sourceMissing = status?.audio?.source_missing
+    const isReconnecting = !isStreaming && status?.stream_health?.reconnecting
+    const streamWaiting = !isStreaming && status?.audio?.stream_waiting
+    const recordWaiting = !isRecording && status?.audio?.record_waiting
+    const streamPending = isReconnecting || streamWaiting
 
     if (authState) {
         return (
@@ -305,6 +310,28 @@ function App() {
                 </div>
             </header>
 
+            {/* Source audio absente : BUTT n'ouvre jamais une autre entrée à la place */}
+            {sourceMissing && (
+                <div className="silence-alert-banner" role="alert">
+                    <div>
+                        <h3 className="silence-alert-title">
+                            <AlertCircle size={22} color="#ffffff" />
+                            Source absente : {status?.audio?.device_name}
+                        </h3>
+                        <p className="silence-alert-subtitle">
+                            BUTT la cherche toutes les 3 secondes.{' '}
+                            {streamWaiting && recordWaiting
+                                ? "La diffusion et l'enregistrement reprendront dès son retour."
+                                : streamWaiting
+                                ? 'La diffusion reprendra dès son retour.'
+                                : recordWaiting
+                                ? "L'enregistrement reprendra dès son retour."
+                                : 'Vérifiez son câble USB et son alimentation.'}
+                        </p>
+                    </div>
+                </div>
+            )}
+
             {/* Détecteur de Silence Visuel — Bandeau d'Alerte Rouge (Étape 2) */}
             {status?.silence?.alarm && (
                 <div className="silence-alert-banner" role="alert">
@@ -329,11 +356,13 @@ function App() {
                 <div className={`ribbon-card ${isStreaming ? 'live-active' : ''}`}>
                     <div className="ribbon-info">
                         <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
-                            <div className={`badge ${isStreaming ? 'badge-live' : status?.stream_health?.reconnecting ? 'badge-recording' : 'badge-idle'}`}>
+                            <div className={`badge ${isStreaming ? 'badge-live' : streamPending ? 'badge-recording' : 'badge-idle'}`}>
                                 <Radio size={14} />
                                 {isStreaming
                                     ? 'EN DIRECT (ON AIR)'
-                                    : status?.stream_health?.reconnecting
+                                    : streamWaiting
+                                    ? 'EN ATTENTE DE LA SOURCE'
+                                    : isReconnecting
                                     ? 'RECONNEXION AUTO...'
                                     : 'VEILLE STREAM'}
                             </div>
@@ -363,14 +392,18 @@ function App() {
                     </div>
 
                     <button
-                        className={`btn ${isStreaming ? 'btn-danger' : 'btn-primary'}`}
+                        className={`btn ${isStreaming || streamPending ? 'btn-danger' : 'btn-primary'}`}
                         style={{ minWidth: 140, height: 48 }}
                         disabled={actionLoading}
-                        onClick={() => sendCommand(isStreaming ? 'stop_streaming' : 'start_streaming')}
+                        onClick={() => sendCommand(isStreaming || streamPending ? 'stop_streaming' : 'start_streaming')}
                     >
                         {isStreaming ? (
                             <>
                                 <Power size={18} /> COUPER DIRECT
+                            </>
+                        ) : streamPending ? (
+                            <>
+                                <Power size={18} /> ANNULER
                             </>
                         ) : (
                             <>
@@ -386,7 +419,7 @@ function App() {
                         <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
                             <div className={`badge ${isRecording ? 'badge-recording' : 'badge-idle'}`}>
                                 <Mic size={14} />
-                                {isRecording ? 'ENREGISTREMENT EN COURS' : 'VEILLE ENREGISTREMENT'}
+                                {isRecording ? 'ENREGISTREMENT EN COURS' : recordWaiting ? 'EN ATTENTE DE LA SOURCE' : 'VEILLE ENREGISTREMENT'}
                             </div>
                         </div>
                         <div className="timer-large">{formatTime(status?.rec_seconds)}</div>
@@ -402,14 +435,18 @@ function App() {
                     </div>
 
                     <button
-                        className={`btn ${isRecording ? 'btn-danger' : 'btn-success'}`}
+                        className={`btn ${isRecording || recordWaiting ? 'btn-danger' : 'btn-success'}`}
                         style={{ minWidth: 140, height: 48 }}
                         disabled={actionLoading}
-                        onClick={() => sendCommand(isRecording ? 'stop_recording' : 'start_recording')}
+                        onClick={() => sendCommand(isRecording || recordWaiting ? 'stop_recording' : 'start_recording')}
                     >
                         {isRecording ? (
                             <>
                                 <Power size={18} /> STOP REC
+                            </>
+                        ) : recordWaiting ? (
+                            <>
+                                <Power size={18} /> ANNULER
                             </>
                         ) : (
                             <>
@@ -455,6 +492,11 @@ function App() {
                                 sendCommand('select_audio_device', { index: newIdx })
                             }}
                         >
+                            {sourceMissing && (
+                                <option value={-1} disabled>
+                                    {status?.audio?.device_name} (absente)
+                                </option>
+                            )}
                             {status?.audio?.devices?.map((dev) => (
                                 <option key={dev.index} value={dev.index}>
                                     {dev.name} ({dev.channels} ch)

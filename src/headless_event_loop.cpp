@@ -99,14 +99,18 @@ int headless_event_loop_run(void) {
     auto now = std::chrono::steady_clock::now();
 
     // 1. Process Commands (Thread-safe tasks injected from outside)
+    // The queue is not locked while a command runs: connecting may take a while,
+    // and the web server must remain able to queue other commands.
+    std::queue<Command> commands;
     {
       std::lock_guard<std::mutex> lock(g_command_mutex);
-      while (!g_command_queue.empty()) {
-        Command cmd = g_command_queue.front();
-        g_command_queue.pop();
-        if (cmd.callback) {
-          cmd.callback(cmd.userdata);
-        }
+      std::swap(commands, g_command_queue);
+    }
+    while (!commands.empty()) {
+      Command cmd = commands.front();
+      commands.pop();
+      if (cmd.callback) {
+        cmd.callback(cmd.userdata);
       }
     }
 
