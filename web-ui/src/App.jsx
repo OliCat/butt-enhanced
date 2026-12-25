@@ -231,6 +231,7 @@ function App() {
     const streamWaiting = !isStreaming && status?.audio?.stream_waiting
     const recordWaiting = !isRecording && status?.audio?.record_waiting
     const streamPending = isReconnecting || streamWaiting
+    const aesErrorRecent = (status?.aes67?.last_send_error_age_s ?? Infinity) < 60
 
     if (authState) {
         return (
@@ -903,7 +904,7 @@ function App() {
                             </div>
                             <div className="telemetry-box">
                                 <span className="telemetry-label">Gigue / Perte</span>
-                                <span className="telemetry-value" style={{ color: (status?.aes67?.send_errors || 0) > 0 ? '#f87171' : '#e2e8f0' }}>
+                                <span className="telemetry-value" style={{ color: aesErrorRecent ? '#f87171' : '#e2e8f0' }}>
                                     {(status?.aes67?.jitter_us || 0).toFixed(0)} µs • {status?.aes67?.send_errors || 0} err
                                 </span>
                             </div>
@@ -929,15 +930,33 @@ function App() {
                                     {status?.aes67?.last_interval_us > 0 && ` (~${(status.aes67.last_interval_us / 1000).toFixed(2)} ms/pkt)`}
                                 </span>
                             </div>
+                            {status?.aes67?.last_send_error && (
+                                <div className="info-row">
+                                    <span className="info-row-label">Dernière erreur d'envoi :</span>
+                                    <span className="info-row-value">
+                                        il y a {formatTime(status.aes67.last_send_error_age_s)} ({status.aes67.last_send_error})
+                                    </span>
+                                </div>
+                            )}
+                            <div className="info-row">
+                                <span className="info-row-label">Horloge de la source :</span>
+                                <span className="info-row-value">
+                                    {(status?.aes67?.clock_ppm ?? 0).toFixed(1)} ppm • marge {(status?.aes67?.buffer_min_ms ?? 0).toFixed(0)} ms
+                                </span>
+                            </div>
+                            <div className="info-row">
+                                <span className="info-row-label">Trous / sauts :</span>
+                                <span className="info-row-value">
+                                    {status?.aes67?.rb_underruns ?? 0} / {status?.aes67?.rb_drops ?? 0}
+                                </span>
+                            </div>
                             <div className="info-row">
                                 <span className="info-row-label">Horloge PTP (IEEE 1588) :</span>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                                    <span className="info-row-value" style={{ fontSize: '0.75rem', color: status?.aes67?.ptp_synchronized ? '#34d399' : '#94a3b8' }}>
+                                    <span className="info-row-value" style={{ fontSize: '0.75rem', color: '#94a3b8' }}>
                                         {status?.aes67?.ptp_enabled
-                                            ? status?.aes67?.ptp_synchronized
-                                                ? `SYNC (Offset: ${status?.aes67?.ptp_offset_ns ?? 0} ns)`
-                                                : 'ATTENTE MASTER...'
-                                            : 'Horloge Monotone Locale'}
+                                            ? 'Simulée : aucun effet'
+                                            : 'Désactivée'}
                                     </span>
                                     <button
                                         className={`toggle-btn ${status?.aes67?.ptp_enabled ? 'active' : ''}`}

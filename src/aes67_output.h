@@ -60,6 +60,11 @@ typedef struct {
     double current_pps;
     double current_kbps;
     int last_errno;
+    double last_send_error_s;   // horloge monotone, 0 si aucune erreur
+    unsigned long long rb_drops;   // sauts : son jeté parce que le tampon débordait
+    double clock_ppm;           // écart mesuré entre la source et ce Mac
+    double buffer_min_ms;       // creux du tampon sur la dernière fenêtre
+    volatile size_t last_write_bytes; // taille du dernier bloc reçu du mixer
     bool initialized;
 } aes67_output_t;
 

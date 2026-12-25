@@ -1,3 +1,4 @@
+#include <time.h>
 #include "web_api.h"
 #include "web_auth.h"
 #include "../config.h"
@@ -737,6 +738,22 @@ static char *build_status_json(void) {
                           aes_inst ? (double)aes_inst->send_errors : 0);
   cJSON_AddNumberToObject(aes_obj, "rb_underruns",
                           aes_inst ? (double)aes_inst->rb_underruns : 0);
+  cJSON_AddNumberToObject(aes_obj, "rb_drops",
+                          aes_inst ? (double)aes_inst->rb_drops : 0);
+  cJSON_AddNumberToObject(aes_obj, "clock_ppm",
+                          aes_inst ? round(aes_inst->clock_ppm * 10) / 10 : 0);
+  cJSON_AddNumberToObject(
+      aes_obj, "buffer_min_ms",
+      aes_inst ? round(aes_inst->buffer_min_ms * 10) / 10 : 0);
+  if (aes_inst && aes_inst->last_send_error_s > 0) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    cJSON_AddNumberToObject(aes_obj, "last_send_error_age_s",
+                            (double)now.tv_sec -
+                                floor(aes_inst->last_send_error_s));
+    cJSON_AddStringToObject(aes_obj, "last_send_error",
+                            strerror(aes_inst->last_errno));
+  }
   cJSON_AddNumberToObject(aes_obj, "pps",
                           (aes_inst && aes_active) ? aes_inst->current_pps : 0);
   cJSON_AddNumberToObject(

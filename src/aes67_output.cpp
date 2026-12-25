@@ -19,6 +19,8 @@
 #include <pthread.h>
 #include <time.h>
 #include "ringbuffer.h"
+#include <limits.h>
+#include <math.h>
 
 // Structure pour l'en-tête RTP
 typedef struct {
@@ -63,6 +65,14 @@ static aes67_output_t global_aes67_output = {0};
 static int aes67_socket = -1;
 static uint16_t aes67_sequence_number = 0;
 static uint32_t aes67_timestamp = 0;
+
+// La source (console) et ce Mac ont chacun leur horloge. Les paquets sont émis au
+// rythme de la source : la cadence est ajustée pour que le creux du tampon reste à
+// AES67_MARGIN_MS. Sans cela, le tampon finit toujours par se vider ou déborder.
+#define AES67_MARGIN_MS 15.0
+#define AES67_EXCESS_MS 100.0 // au-delà, un seul saut plutôt qu'un retard durable
+#define AES67_WINDOW_S 2.0
+#define AES67_MAX_PPM 500.0
 
 // Fonction pour obtenir l'instance globale
 aes67_output_t* aes67_output_get_global_instance(void) {
@@ -256,7 +266,15 @@ int aes67_output_init(aes67_output_t* output) {
     }
     // Ringbuffer doit pouvoir contenir au moins 200ms pour absorber les gros buffers du mixer
     // Le mixer peut envoyer jusqu'à ~100ms d'un coup (19200 bytes pour 48kHz stéréo)
-    output->input_rb_capacity = output->float_packet_buffer_size * 256; // ~256ms
+    size_t rb_packets = 256; // ~256ms
+    if (cfg.audio.buffer_ms > 0) {
+        size_t needed = (size_t)((4.0 * cfg.audio.buffer_ms + AES67_EXCESS_MS) / output->config.packet_duration_ms);
+        if (needed > rb_packets) rb_packets = needed;
+    }
+    output->input_rb_capacity = output->float_packet_buffer_size * rb_packets;
+    output->last_write_bytes = 0;
+    output->clock_ppm = 0;
+    output->buffer_min_ms = 0;
     ringbuf_t* rb = (ringbuf_t*)malloc(sizeof(ringbuf_t));
     if (!rb) {
         fprintf(stderr, "AES67: Erreur alloc ringbuffer struct\n");
@@ -312,10 +330,25 @@ int aes67_output_send(aes67_output_t* output, const void* audio_data, size_t dat
     // Écrire les données float interleavées dans le ringbuffer
     ringbuf_t* rb = (ringbuf_t*)output->input_rb_handle;
     if (rb) {
-        rb_write(rb, (char*)audio_data, (unsigned int)data_size);
+        output->last_write_bytes = data_size;
+        // rb_write() ne vérifie pas la place : un débordement corromprait le tampon
+        if (data_size + (size_t)rb_filled(rb) > output->input_rb_capacity) {
+            output->rb_drops++;
+        } else {
+            rb_write(rb, (char*)audio_data, (unsigned int)data_size);
+        }
     }
 
     return 0;
+}
+
+// Jeter le son le plus ancien
+static void aes67_discard(aes67_output_t* output, ringbuf_t* rb, size_t bytes) {
+    while (bytes > 0) {
+        size_t n = bytes < output->float_packet_buffer_size ? bytes : output->float_packet_buffer_size;
+        rb_read_len(rb, (char*)output->float_packet_buffer, (unsigned int)n);
+        bytes -= n;
+    }
 }
 
 // Thread d'envoi AES67 (émission RTP isochrone continue avec limiteur anti-rafale)
@@ -334,9 +367,9 @@ static void* aes67_sender_thread(void* arg) {
     int current_port = output->config.destination_port;
     strncpy(current_ip, output->config.destination_ip, sizeof(current_ip) - 1);
 
-    // Durée nominale du paquet en nanosecondes (ex: 1.0ms = 1_000_000 ns)
-    float duration_ms = (output->config.packet_duration_ms > 0.0f) ? output->config.packet_duration_ms : 1.0f;
-    uint64_t packet_duration_ns = (uint64_t)(duration_ms * 1000000.0f);
+    // Durée réelle du paquet (à 44,1 kHz : 44 échantillons, soit un peu moins de 1 ms)
+    double nominal_ns = 1e9 * (double)output->samples_per_packet / (double)output->config.sample_rate;
+    uint64_t packet_duration_ns = (uint64_t)nominal_ns;
     if (packet_duration_ns == 0) packet_duration_ns = 1000000ULL;
 
     // Espacement minimal incompressible entre deux paquets (50% de la période nominale, ex: 500 µs)
@@ -351,6 +384,18 @@ static void* aes67_sender_thread(void* arg) {
     unsigned long long rate_window_bytes = 0;
     double nominal_interval_us = (double)packet_duration_ns / 1000.0;
 
+    // Asservissement de la cadence sur la source
+    const double frame_bytes = (double)output->config.channels * sizeof(float);
+    const double bytes_per_ms = frame_bytes * output->config.sample_rate / 1000.0;
+    const size_t margin_bytes = (size_t)(AES67_MARGIN_MS * output->config.sample_rate / 1000.0) * (size_t)frame_bytes;
+    bool primed = false;      // le tampon a atteint sa marge de départ
+    bool starved = false;     // un trou est en cours
+    double drift_ppm = 0.0;   // écart d'horloge appris
+    double pace_ppm = 0.0;    // correction appliquée (positive : émettre plus vite)
+    double target_frac_ns = 0.0;
+    int window_min = INT_MAX;
+    uint64_t window_start_ns = target_time_ns;
+
     while (output->sender_running) {
         if (!output->config.active) {
             output->current_pps = 0.0;
@@ -361,6 +406,7 @@ static void* aes67_sender_thread(void* arg) {
             rate_window_pkts = 0;
             rate_window_bytes = 0;
             last_send_ns = 0;
+            primed = false;
             continue;
         }
 
@@ -392,20 +438,56 @@ static void* aes67_sender_thread(void* arg) {
         ringbuf_t* rb = (ringbuf_t*)output->input_rb_handle;
         int filled = rb ? rb_filled(rb) : 0;
 
-        if (filled >= (int)float_block_bytes) {
+        if (!primed) {
+            // Attendre un bloc du mixer plus la marge, puis repartir exactement de là
+            size_t wanted = output->last_write_bytes + margin_bytes;
+            if (output->last_write_bytes > 0 && filled >= (int)wanted) {
+                aes67_discard(output, rb, (size_t)filled - wanted);
+                filled = (int)wanted;
+                primed = true;
+                starved = false;
+                window_min = INT_MAX;
+                window_start_ns = audio_get_monotonic_time_ns();
+            }
+        } else if (filled < window_min) {
+            window_min = filled;
+        }
+
+        if (!primed) {
+            memset(output->float_packet_buffer, 0, float_block_bytes);
+        } else if (filled >= (int)float_block_bytes) {
+            starved = false;
             // Lecture nominale d'un bloc complet depuis le ringbuffer
             rb_read_len(rb, (char*)output->float_packet_buffer, (unsigned int)float_block_bytes);
         } else if (filled > 0) {
             // Données partielles : lecture puis complétion par du silence
             rb_read_len(rb, (char*)output->float_packet_buffer, (unsigned int)filled);
             memset((char*)output->float_packet_buffer + filled, 0, float_block_bytes - (size_t)filled);
-            output->rb_underruns++;
+            if (!starved) output->rb_underruns++;
+            starved = true;
         } else {
             // Silence complet (absence de données ou blanc antenne) : émission de zéros
             memset(output->float_packet_buffer, 0, float_block_bytes);
-            if (output->packets_sent > 100) {
-                output->rb_underruns++;
+            if (!starved) output->rb_underruns++; // un trou, quelle que soit sa durée
+            starved = true;
+        }
+
+        uint64_t window_now_ns = audio_get_monotonic_time_ns();
+        if (primed && window_now_ns > window_start_ns + (uint64_t)(AES67_WINDOW_S * 1e9) && window_min != INT_MAX) {
+            double min_ms = window_min / bytes_per_ms;
+            if (min_ms > AES67_MARGIN_MS + AES67_EXCESS_MS) {
+                aes67_discard(output, rb, (size_t)window_min - margin_bytes);
+                output->rb_drops++;
+                min_ms = AES67_MARGIN_MS;
             }
+            double error_ms = min_ms - AES67_MARGIN_MS;
+            drift_ppm += 0.9 * AES67_WINDOW_S * error_ms;
+            drift_ppm = fmax(-AES67_MAX_PPM, fmin(AES67_MAX_PPM, drift_ppm));
+            pace_ppm = fmax(-AES67_MAX_PPM, fmin(AES67_MAX_PPM, drift_ppm + 60.0 * error_ms));
+            output->clock_ppm = drift_ppm;
+            output->buffer_min_ms = min_ms;
+            window_min = INT_MAX;
+            window_start_ns = window_now_ns;
         }
 
         // Mise à jour du mini-PLL si activé
@@ -444,6 +526,7 @@ static void* aes67_sender_thread(void* arg) {
         ssize_t sent = sendto(aes67_socket, output->packet_buffer, packet_size, 0,
                               (struct sockaddr*)&dest_addr, sizeof(dest_addr));
 
+        int send_errno = errno;
         uint64_t now_ns = audio_get_monotonic_time_ns();
         if (sent >= 0) {
             output->packets_sent++;
@@ -458,7 +541,8 @@ static void* aes67_sender_thread(void* arg) {
             }
         } else {
             output->send_errors++;
-            output->last_errno = errno;
+            output->last_errno = send_errno;
+            output->last_send_error_s = (double)now_ns / 1e9;
         }
 
         // Calcul du débit effectif (pps & kbps) sur fenêtre glissante de 500 ms
@@ -478,7 +562,9 @@ static void* aes67_sender_thread(void* arg) {
         aes67_timestamp += (uint32_t)output->samples_per_packet;
 
         // Pacing régulier haute précision (1ms) sans rafale de rattrapage
-        target_time_ns += packet_duration_ns;
+        target_frac_ns += nominal_ns * (1.0 - pace_ppm * 1e-6);
+        target_time_ns += (uint64_t)target_frac_ns;
+        target_frac_ns -= (double)(uint64_t)target_frac_ns;
 
         if (target_time_ns > now_ns) {
             uint64_t sleep_ns = target_time_ns - now_ns;
@@ -486,8 +572,9 @@ static void* aes67_sender_thread(void* arg) {
             ts.tv_sec = (time_t)(sleep_ns / 1000000000ULL);
             ts.tv_nsec = (long)(sleep_ns % 1000000000ULL);
             nanosleep(&ts, &ts);
-        } else if (now_ns > target_time_ns + (2 * packet_duration_ns)) {
-            // Retard > 2 paquets (2ms) : resynchroniser immédiatement target_time pour interdire toute rafale
+        } else if (now_ns > target_time_ns + 100000000ULL) {
+            // Un petit retard se rattrape, sinon la cadence moyenne baisse et le tampon gonfle.
+            // min_inter_packet_ns interdit toute rafale. Au-delà de 100 ms, on repart de maintenant.
             target_time_ns = now_ns;
         }
     }
