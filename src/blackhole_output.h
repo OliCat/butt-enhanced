@@ -8,6 +8,8 @@
 #include <AudioUnit/AudioUnit.h>
 #include <vector>
 #include <mutex>
+#include <atomic>
+#include <samplerate.h>
 #include "ringbuffer.h"
 
 class BlackHoleOutput {
@@ -30,6 +32,11 @@ public:
     // Fermer la sortie BlackHole
     void close();
 
+    // État de l'asservissement d'horloge, pour l'interface
+    double clockPpm() const { return clock_ppm_; }
+    double reserveMs() const { return reserve_ms_; }
+    unsigned underruns() const { return underruns_; }
+
 private:
     AudioUnit output_unit_;
     bool initialized_;
@@ -46,6 +53,18 @@ private:
     std::vector<char> temp_read_buffer_;        // Buffer temporaire de lecture
     UInt32 max_frames_per_callback_;            // Taille maximale des buffers
     
+    // La console donne le rythme des données reçues, le Mac celui de BlackHole.
+    // Un rééchantillonnage infime (quelques ppm) compense l'écart : sans lui, la
+    // réserve finit par s'épuiser (en 7 h à 18 ppm) et des trous apparaissent.
+    SRC_STATE* resampler_;
+    std::vector<float> resampled_;
+    double level_avg_ms_;       // réserve moyenne, -1 si pas encore mesurée
+    double drift_ppm_;          // écart appris
+    std::atomic<double> clock_ppm_;
+    std::atomic<double> reserve_ms_;
+    std::atomic<unsigned> underruns_;
+    const float* matchClock(const float* audio_data, int* num_frames);
+
     // Trouver l'ID du périphérique BlackHole
     AudioDeviceID findBlackHoleDevice();
     

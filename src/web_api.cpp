@@ -708,6 +708,15 @@ static char *build_status_json(void) {
   populate_presets_array(presets_arr);
 
   // AES67 Output
+  double bh_ppm, bh_reserve_ms;
+  unsigned bh_underruns;
+  if (snd_get_blackhole_status(&bh_ppm, &bh_reserve_ms, &bh_underruns)) {
+    cJSON *bh_obj = cJSON_AddObjectToObject(root, "blackhole");
+    cJSON_AddNumberToObject(bh_obj, "clock_ppm", round(bh_ppm * 10) / 10);
+    cJSON_AddNumberToObject(bh_obj, "reserve_ms", round(bh_reserve_ms));
+    cJSON_AddNumberToObject(bh_obj, "underruns", bh_underruns);
+  }
+
   cJSON *aes_obj = cJSON_AddObjectToObject(root, "aes67");
   aes67_output_t *aes_inst = aes67_output_get_global_instance();
   bool aes_active = aes_inst && aes67_output_is_active(aes_inst);

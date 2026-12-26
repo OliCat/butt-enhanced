@@ -2,6 +2,7 @@
 #include <iostream>
 #include <cstring>
 #include <cmath>
+#include <algorithm>
 
 BlackHoleOutput::BlackHoleOutput()
     : output_unit_(nullptr)
@@ -10,6 +11,12 @@ BlackHoleOutput::BlackHoleOutput()
     , sample_rate_(48000)
     , channels_(2)
     , max_frames_per_callback_(0)
+    , resampler_(nullptr)
+    , level_avg_ms_(-1.0)
+    , drift_ppm_(0.0)
+    , clock_ppm_(0.0)
+    , reserve_ms_(0.0)
+    , underruns_(0)
 {
     memset(&audio_ringbuffer_, 0, sizeof(audio_ringbuffer_));
 }
@@ -311,6 +318,17 @@ bool BlackHoleOutput::initialize(int sample_rate, int channels) {
     // On va le démarrer dans send() quand on aura des vraies données audio.
     // Cela évite de lire du silence au démarrage.
     audio_started_ = false;
+
+    int src_error = 0;
+    resampler_ = src_new(SRC_SINC_BEST_QUALITY, channels_, &src_error);
+    if (!resampler_) {
+        std::cerr << "⚠️  BlackHole: pas de compensation d'horloge: " << src_strerror(src_error) << std::endl;
+    }
+    level_avg_ms_ = -1.0;
+    drift_ppm_ = 0.0;
+    clock_ppm_ = 0.0;
+    reserve_ms_ = 0.0;
+
     std::cerr << "✅ BlackHole: AudioUnit prêt (sera démarré au premier envoi de données)" << std::endl;
     
     initialized_ = true;
@@ -364,6 +382,7 @@ OSStatus BlackHoleOutput::render(
     bool is_low_buffer = (filled < static_cast<int>(min_buffer_level));
     
     if (is_underrun) {
+        if (!was_underrun) underruns_++;
         std::fill(render_buffer_.begin(), render_buffer_.begin() + (inNumberFrames * channels_), 0.0f);
         
         if (filled > 0) {
@@ -491,6 +510,47 @@ OSStatus BlackHoleOutput::render(
     return noErr;
 }
 
+const float* BlackHoleOutput::matchClock(const float* audio_data, int* num_frames) {
+    if (!resampler_) {
+        return audio_data;
+    }
+
+    double pace_ppm = 0.0;
+    if (audio_started_) {
+        const double block_ms = 1000.0 * *num_frames / sample_rate_;
+        const double target_ms = std::max(250.0, 500.0 - block_ms);
+        const double level_ms = 1000.0 * rb_filled(&audio_ringbuffer_) / (sample_rate_ * channels_ * sizeof(float));
+
+        // Moyenne sur 5 s environ : le niveau saute d'un bloc à chaque lecture
+        if (level_avg_ms_ < 0) level_avg_ms_ = level_ms;
+        level_avg_ms_ += (level_ms - level_avg_ms_) * std::min(1.0, block_ms / 5000.0);
+
+        // Correction très lente : la hauteur du son ne bouge jamais audiblement
+        const double error_ms = level_avg_ms_ - target_ms;
+        if (fabs(error_ms) < 65.0) {
+            drift_ppm_ += 0.00625 * error_ms * block_ms / 1000.0;
+        }
+        drift_ppm_ = std::max(-300.0, std::min(300.0, drift_ppm_));
+        pace_ppm = std::max(-300.0, std::min(300.0, drift_ppm_ + 5.0 * error_ms));
+        clock_ppm_ = drift_ppm_;
+        reserve_ms_ = level_avg_ms_;
+    }
+
+    resampled_.resize((*num_frames + 64) * 2 * channels_);
+    SRC_DATA d;
+    memset(&d, 0, sizeof(d));
+    d.data_in = const_cast<float*>(audio_data);
+    d.data_out = resampled_.data();
+    d.input_frames = *num_frames;
+    d.output_frames = (*num_frames + 64) * 2;
+    d.src_ratio = 1.0 - pace_ppm * 1e-6; // réserve trop pleine : produire un peu moins
+    if (src_process(resampler_, &d) != 0) {
+        return audio_data;
+    }
+    *num_frames = static_cast<int>(d.output_frames_gen);
+    return resampled_.data();
+}
+
 bool BlackHoleOutput::send(const float* audio_data, int num_frames) {
     if (!initialized_ || !output_unit_) {
         static int error_count = 0;
@@ -513,6 +573,7 @@ bool BlackHoleOutput::send(const float* audio_data, int num_frames) {
         }
     }
     
+    audio_data = matchClock(audio_data, &num_frames);
     size_t data_size = num_frames * channels_ * sizeof(float);
     
     // 🔧 CORRECTION: Le ring buffer a son propre mutex interne, donc nous n'avons pas besoin
@@ -572,6 +633,10 @@ void BlackHoleOutput::close() {
         AudioUnitUninitialize(output_unit_);
         AudioComponentInstanceDispose(output_unit_);
         output_unit_ = nullptr;
+    }
+    if (resampler_) {
+        src_delete(resampler_);
+        resampler_ = nullptr;
     }
     
     // Vider le ring buffer

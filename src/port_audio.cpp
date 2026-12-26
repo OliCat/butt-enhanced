@@ -139,6 +139,19 @@ static std::atomic<int> stream_threads_running{0};
 static std::atomic<int> rec_threads_running{0};
 static pthread_mutex_t shared_state_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+bool snd_get_blackhole_status(double *ppm, double *reserve_ms,
+                              unsigned *underruns) {
+#ifdef __APPLE__
+  if (blackhole_initialized) {
+    *ppm = blackhole_output.clockPpm();
+    *reserve_ms = blackhole_output.reserveMs();
+    *underruns = blackhole_output.underruns();
+    return true;
+  }
+#endif
+  return false;
+}
+
 static long long monotonic_ms(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);

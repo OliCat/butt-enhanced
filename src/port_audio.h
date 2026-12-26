@@ -104,6 +104,8 @@ bool snd_source_is_missing(void);
 void snd_source_set_missing(bool missing);
 long snd_ms_since_last_audio(void); // -1 if no stream is open
 long snd_ms_since_open(void);       // -1 if no stream is open
+bool snd_get_blackhole_status(double *ppm, double *reserve_ms,
+                              unsigned *underruns); // false if not in use
 int snd_rescan_devices(void);       // returns 1 if the device list has changed
 
 // Protects what the web server thread reads while the main thread may replace

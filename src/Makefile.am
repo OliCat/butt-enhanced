@@ -68,6 +68,13 @@ endif
 endif #!CLIENT_ONLY
 
 
+# Recompile everything when a header changes, even if configure was run with
+# --disable-dependency-tracking. Otherwise objects built with different versions
+# of a structure get linked together, without any error message.
+if !CLIENT_ONLY
+$(butt_OBJECTS): $(wildcard $(srcdir)/*.h $(srcdir)/*.hpp $(srcdir)/FLTK/*.h $(srcdir)/FLTK/FL/*.H $(srcdir)/stereo_tool_sdk/*.h)
+endif
+
 # To build only the client on windows run ./configure --without-butt --disable-nls
 if WITH_CLIENT 
 bin_PROGRAMS += butt-client

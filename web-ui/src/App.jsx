@@ -950,6 +950,14 @@ function App() {
                                     {status?.aes67?.rb_underruns ?? 0} / {status?.aes67?.rb_drops ?? 0}
                                 </span>
                             </div>
+                            {status?.blackhole && (
+                                <div className="info-row">
+                                    <span className="info-row-label">Sortie BlackHole (Audition) :</span>
+                                    <span className="info-row-value">
+                                        {status.blackhole.clock_ppm.toFixed(1)} ppm • réserve {status.blackhole.reserve_ms} ms • trous {status.blackhole.underruns}
+                                    </span>
+                                </div>
+                            )}
                             <div className="info-row">
                                 <span className="info-row-label">Horloge PTP (IEEE 1588) :</span>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
